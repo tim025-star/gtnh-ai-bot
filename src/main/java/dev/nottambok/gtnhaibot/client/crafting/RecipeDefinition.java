@@ -9,6 +9,9 @@ import java.util.Map;
 
 public final class RecipeDefinition {
 
+    /** GregTech counts output chances in hundredths of a percent; this is a certain output. */
+    public static final int CERTAIN = 10000;
+
     private final String id;
     private final String provider;
     private final RecipeStation station;
@@ -23,6 +26,7 @@ public final class RecipeDefinition {
     private final MachineRecipe machine;
     private final FluidContainer outputContainer;
     private final boolean hazardous;
+    private final int outputChance;
 
     public RecipeDefinition(String id, String provider, RecipeStation station, String stationId, StackKey output,
         int outputCount, List<IngredientRequirement> slots, int width, int height, boolean shaped, boolean executable) {
@@ -76,8 +80,32 @@ public final class RecipeDefinition {
     public RecipeDefinition(String id, String provider, RecipeStation station, String stationId, StackKey output,
         int outputCount, List<IngredientRequirement> slots, int width, int height, boolean shaped, boolean executable,
         MachineRecipe machine, FluidContainer outputContainer, boolean hazardous) {
+        this(
+            id,
+            provider,
+            station,
+            stationId,
+            output,
+            outputCount,
+            slots,
+            width,
+            height,
+            shaped,
+            executable,
+            machine,
+            outputContainer,
+            hazardous,
+            CERTAIN);
+    }
+
+    /** @param outputChance how likely one run makes the output, out of {@link #CERTAIN} */
+    public RecipeDefinition(String id, String provider, RecipeStation station, String stationId, StackKey output,
+        int outputCount, List<IngredientRequirement> slots, int width, int height, boolean shaped, boolean executable,
+        MachineRecipe machine, FluidContainer outputContainer, boolean hazardous, int outputChance) {
         if (id == null || id.length() == 0) throw new IllegalArgumentException("recipe id required");
         if (output == null || outputCount < 1) throw new IllegalArgumentException("recipe output required");
+        if (outputChance < 1 || outputChance > CERTAIN)
+            throw new IllegalArgumentException("output chance out of range");
         this.id = id;
         this.provider = provider;
         this.station = station;
@@ -92,6 +120,7 @@ public final class RecipeDefinition {
         this.machine = machine;
         this.outputContainer = outputContainer;
         this.hazardous = hazardous;
+        this.outputChance = outputChance;
     }
 
     /** Whether running it means carrying an item that burns or irradiates its carrier, such as a molten cell. */
@@ -121,6 +150,30 @@ public final class RecipeDefinition {
 
     public int getOutputCount() {
         return outputCount;
+    }
+
+    /** How likely one run makes the output, out of {@link #CERTAIN}. A GregTech machine rolls each output alone. */
+    public int getOutputChance() {
+        return outputChance;
+    }
+
+    /**
+     * Whether a run may make less than the recipe lists: a chanced output, or a cleanroom that is not yet fully clean
+     * and voids some.
+     */
+    public boolean isYieldUncertain() {
+        return outputChance < CERTAIN || machine != null && machine.needsCleanroom();
+    }
+
+    /** The runs that make the amount on average; a chanced output needs more runs than its count alone says. */
+    public int craftsFor(int amount) {
+        long perRun = (long) outputCount * outputChance;
+        return (int) ((amount * (long) CERTAIN + perRun - 1) / perRun);
+    }
+
+    /** What the runs make on average, rounded down; the whole count for a certain output. */
+    public int expectedOutput(int crafts) {
+        return (int) ((long) crafts * outputCount * outputChance / CERTAIN);
     }
 
     public List<IngredientRequirement> getSlots() {

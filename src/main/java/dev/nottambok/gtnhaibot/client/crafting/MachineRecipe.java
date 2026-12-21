@@ -14,6 +14,7 @@ public final class MachineRecipe {
     private final int fluidAmount;
     private final String fluidOutput;
     private final int fluidOutputAmount;
+    private final boolean cleanroom;
 
     public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit) {
         this(recipeMap, euPerTick, durationTicks, circuit, null, 0);
@@ -26,6 +27,21 @@ public final class MachineRecipe {
 
     public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit, String fluidInput,
         int fluidAmount, String fluidOutput, int fluidOutputAmount) {
+        this(
+            recipeMap,
+            euPerTick,
+            durationTicks,
+            circuit,
+            fluidInput,
+            fluidAmount,
+            fluidOutput,
+            fluidOutputAmount,
+            false);
+    }
+
+    /** @param cleanroom whether the machine must stand inside a running cleanroom */
+    public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit, String fluidInput,
+        int fluidAmount, String fluidOutput, int fluidOutputAmount, boolean cleanroom) {
         if (recipeMap == null || recipeMap.length() == 0) throw new IllegalArgumentException("recipe map required");
         if (fluidInput != null && fluidAmount < 1 || fluidOutput != null && fluidOutputAmount < 1)
             throw new IllegalArgumentException("fluid amounts must be positive");
@@ -37,6 +53,7 @@ public final class MachineRecipe {
         this.fluidAmount = fluidInput == null ? 0 : fluidAmount;
         this.fluidOutput = fluidOutput;
         this.fluidOutputAmount = fluidOutput == null ? 0 : fluidOutputAmount;
+        this.cleanroom = cleanroom;
     }
 
     /** The recipe map's unlocalized name, such as gt.recipe.assembler. */
@@ -74,5 +91,13 @@ public final class MachineRecipe {
 
     public int getFluidOutputAmount() {
         return fluidOutputAmount;
+    }
+
+    /**
+     * Whether only a basic machine inside a running cleanroom starts the recipe. A cleanroom that is not yet fully
+     * clean voids some outputs.
+     */
+    public boolean needsCleanroom() {
+        return cleanroom;
     }
 }

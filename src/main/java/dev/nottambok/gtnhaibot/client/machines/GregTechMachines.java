@@ -79,6 +79,8 @@ public final class GregTechMachines {
     private static Class<?> basicMachine;
     private static Class<?> recipeMapWorkable;
     private static Class<?> slotItemHandler;
+    /** MTECleanroom's own test of a block in its structure, which reads the world the client sees. */
+    private static Method cleanroomBlockType;
     private static long[] voltages;
     private static boolean loaded;
 
@@ -99,6 +101,11 @@ public final class GregTechMachines {
             }
             try {
                 slotItemHandler = Class.forName("com.gtnewhorizons.modularui.api.forge.SlotItemHandler");
+            } catch (Exception ignored) {}
+            if (gregTechTile != null) try {
+                cleanroomBlockType = Class.forName("gregtech.common.tileentities.machines.multi.MTECleanroom")
+                    .getDeclaredMethod("getBlockType", gregTechTile, int.class, int.class, int.class, int.class);
+                cleanroomBlockType.setAccessible(true);
             } catch (Exception ignored) {}
         }
         return gregTechTile != null;
@@ -202,6 +209,95 @@ public final class GregTechMachines {
         } catch (Exception ex) {
             return true;
         }
+    }
+
+    /** The inside of a cleanroom that is running, where a basic machine may run cleanroom recipes. */
+    public static final class Cleanroom {
+
+        private final int minX, minY, minZ, maxX, maxY, maxZ;
+
+        Cleanroom(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+            this.minX = minX;
+            this.minY = minY;
+            this.minZ = minZ;
+            this.maxX = maxX;
+            this.maxY = maxY;
+            this.maxZ = maxZ;
+        }
+
+        public boolean contains(int x, int y, int z) {
+            return x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ;
+        }
+    }
+
+    /** MTECleanroom's block masks: its ceiling's filter casings, and what its floor may be built of. */
+    private static final int CEILING_FILTER = 2;
+    private static final int FLOOR_BLOCKS = 45;
+    /** How far a cleanroom's walls may stand from its controller, and its floor lie below it. */
+    private static final int MAX_CLEANROOM_HALF_WIDTH = 7;
+    private static final int MAX_CLEANROOM_DEPTH = 14;
+
+    /**
+     * The inside of the cleanroom whose controller is at the tile, or null when it is no cleanroom controller or is not
+     * running. Which machines a cleanroom serves, and how clean it is, are known only on the server; a controller runs
+     * only while its structure is formed, and one that stops loses its cleanness. Its walls are found as the server
+     * finds them, with the controller's own block test on the blocks the client sees: the filter ceiling around the
+     * controller gives the width, the first layer below it made wholly of floor blocks the depth.
+     */
+    public static Cleanroom cleanroom(TileEntity tile) {
+        if (tile == null || !available() || cleanroomBlockType == null || !gregTechTile.isInstance(tile)) return null;
+        try {
+            Object meta = invoke(tile, "getMetaTileEntity");
+            if (!cleanroomBlockType.getDeclaringClass()
+                .isInstance(meta) || !Boolean.TRUE.equals(invoke(tile, "isActive"))) return null;
+            int dxMin = ceilingEdge(meta, tile, -1, 0);
+            int dxMax = ceilingEdge(meta, tile, 1, 0);
+            int dzMin = ceilingEdge(meta, tile, 0, -1);
+            int dzMax = ceilingEdge(meta, tile, 0, 1);
+            if (dxMin == 0 || dxMax == 0 || dzMin == 0 || dzMax == 0) return null;
+            // A floor of blocks the client cannot tell apart (some are allowed by the server's config) is taken as
+            // deep as a cleanroom may be; a machine below it then fails to start and is left out.
+            int dyMin = -MAX_CLEANROOM_DEPTH - 1;
+            for (int dy = -3; dy >= -MAX_CLEANROOM_DEPTH; dy--) {
+                if (isFloor(meta, tile, dy, dxMin, dxMax, dzMin, dzMax)) {
+                    dyMin = dy;
+                    break;
+                }
+            }
+            return new Cleanroom(
+                tile.xCoord + dxMin + 1,
+                tile.yCoord + dyMin + 1,
+                tile.zCoord + dzMin + 1,
+                tile.xCoord + dxMax - 1,
+                tile.yCoord - 1,
+                tile.zCoord + dzMax - 1);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** The offset of the first ceiling block from the controller that is no filter casing, or 0 past the size limit. */
+    private static int ceilingEdge(Object meta, TileEntity tile, int stepX, int stepZ) throws Exception {
+        for (int i = 1; i <= MAX_CLEANROOM_HALF_WIDTH; i++)
+            if (!isCleanroomBlock(meta, tile, stepX * i, 0, stepZ * i, CEILING_FILTER)) return i * (stepX + stepZ);
+        return 0;
+    }
+
+    private static boolean isFloor(Object meta, TileEntity tile, int dy, int dxMin, int dxMax, int dzMin, int dzMax)
+        throws Exception {
+        for (int dx = dxMin; dx <= dxMax; dx++) for (int dz = dzMin; dz <= dzMax; dz++)
+            if (!isCleanroomBlock(meta, tile, dx, dy, dz, FLOOR_BLOCKS)) return false;
+        return true;
+    }
+
+    /**
+     * Asks the controller whether the block at the offset is one of the kinds in the mask, as its structure check does.
+     */
+    private static boolean isCleanroomBlock(Object meta, TileEntity tile, int dx, int dy, int dz, int mask)
+        throws Exception {
+        Object type = cleanroomBlockType
+            .invoke(meta, tile, Integer.valueOf(dx), Integer.valueOf(dy), Integer.valueOf(dz), Integer.valueOf(mask));
+        return type instanceof Enum && !"INVALID".equals(((Enum<?>) type).name());
     }
 
     /** GTNH storage tanks: super and quantum tanks, and GT++ portable tanks. */

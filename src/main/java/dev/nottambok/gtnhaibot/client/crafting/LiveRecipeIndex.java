@@ -55,6 +55,11 @@ public final class LiveRecipeIndex {
     private String currentGregTechMap = "";
     private int gregTechRecipeCount;
     private static final String INTEGRATED_CIRCUIT = "gregtech:gt.integrated_circuit";
+    /**
+     * The special value GTNH gives a recipe with CLEANROOM metadata; a basic machine checks it, not the metadata, and
+     * then starts only inside a cleanroom whose cleanness is above zero.
+     */
+    private static final int CLEANROOM_SPECIAL_VALUE = -200;
     private MessageDigest fingerprintDigest;
     private String fingerprint = "";
     private String error = "";
@@ -184,6 +189,10 @@ public final class LiveRecipeIndex {
                     .append('s');
                 if (machine.getCircuit() != MachineRecipe.NO_CIRCUIT) candidate.append(" circuit=")
                     .append(machine.getCircuit());
+                if (machine.needsCleanroom()) candidate.append(" cleanroom");
+                if (recipe.getOutputChance() < RecipeDefinition.CERTAIN) candidate.append(" chance=")
+                    .append(recipe.getOutputChance() / 100.0)
+                    .append('%');
                 if (machine.getFluidInput() != null) candidate.append(" fluid=")
                     .append(machine.getFluidAmount())
                     .append("mB ")
@@ -422,15 +431,17 @@ public final class LiveRecipeIndex {
             if (found == null) return;
             ingredients.add(kept ? new IngredientRequirement(found.getAlternatives(), 1, false) : found);
         }
-        // A basic machine has one input and one output tank, and special values mean cleanrooms or other conditions
+        // A basic machine has one input and one output tank, and other special values mean low gravity or conditions
         // out of reach.
         FluidStack[] fluidInputs = fluidArrayField(recipe, "mFluidInputs");
         FluidStack fluid = fluidInputs.length == 1 ? fluidInputs[0] : null;
         FluidStack fluidOut = fluidOutputs.length == 1 ? fluidOutputs[0] : null;
+        int special = intField(recipe, "mSpecialValue");
+        boolean cleanroom = special == CLEANROOM_SPECIAL_VALUE;
         boolean runnable = fluidInputs.length <= 1 && fluidOutputs.length <= 1
             && validFluid(fluid) == (fluid != null)
             && validFluid(fluidOut) == (fluidOut != null)
-            && intField(recipe, "mSpecialValue") == 0
+            && (special == 0 || cleanroom)
             && !needsMoreThanAMachine(recipe);
         String fluidName = runnable && fluid != null ? fluid.getFluid()
             .getName() : null;
@@ -445,7 +456,8 @@ public final class LiveRecipeIndex {
             fluidName,
             fluidName == null ? 0 : fluid.amount,
             fluidOutName,
-            fluidOutName == null ? 0 : fluidOut.amount);
+            fluidOutName == null ? 0 : fluidOut.amount,
+            cleanroom);
         if (fluidName != null) {
             Set<String> maps = fluidMaps.get(fluidName);
             if (maps == null) fluidMaps.put(fluidName, maps = new HashSet<String>());
@@ -454,9 +466,10 @@ public final class LiveRecipeIndex {
         int sequence = gregTechRecipeCount++;
         for (int i = 0; i < outputs.length; i++) {
             ItemStack output = outputs[i];
-            if (!isUsableOutput(output)) continue;
-            // A chanced output cannot be planned on; it is still listed so its recipe can be named.
-            boolean guaranteed = chances.length <= i || chances[i] >= 10000;
+            // Each output is rolled alone against its chance, which overclocking leaves as it is.
+            int chance = chances.length <= i ? RecipeDefinition.CERTAIN
+                : Math.min(chances[i], RecipeDefinition.CERTAIN);
+            if (!isUsableOutput(output) || chance <= 0) continue;
             StackKey made = stackKey(output);
             RecipeDefinition definition = new RecipeDefinition(
                 "gregtech:" + currentGregTechMap + ":" + sequence + ":" + i + ":" + made.canonical(),
@@ -469,10 +482,11 @@ public final class LiveRecipeIndex {
                 ingredients.size(),
                 1,
                 false,
-                runnable && guaranteed,
+                runnable,
                 machine,
                 null,
-                Hazards.harmsCarrier(made));
+                Hazards.harmsCarrier(made),
+                chance);
             add(definition);
         }
         if (fluidOutName == null) return;
@@ -509,8 +523,9 @@ public final class LiveRecipeIndex {
     }
 
     /**
-     * GTNH marks recipes with conditions a basic machine on its own cannot meet, or that harm it: a cleanroom, low
-     * gravity, a compressor tier, or a recipe that makes the machine explode or catch fire.
+     * GTNH marks recipes with conditions a basic machine cannot meet, or that harm it: low gravity, a compressor tier a
+     * basic machine never has, or a recipe that makes the machine explode or catch fire when it starts. A cleanroom is
+     * not among them: it is read from the special value, as the machine does.
      */
     private boolean needsMoreThanAMachine(Object recipe) {
         if (recipeConditions == null) return false;
@@ -533,7 +548,7 @@ public final class LiveRecipeIndex {
         try {
             Class<?> constants = Class.forName("gregtech.api.util.GTRecipeConstants");
             List<Object> keys = new ArrayList<Object>();
-            for (String name : new String[] { "CLEANROOM", "LOW_GRAVITY", "EXPLODE", "ON_FIRE" }) keys.add(
+            for (String name : new String[] { "LOW_GRAVITY", "EXPLODE", "ON_FIRE" }) keys.add(
                 constants.getField(name)
                     .get(null));
             keys.add(
