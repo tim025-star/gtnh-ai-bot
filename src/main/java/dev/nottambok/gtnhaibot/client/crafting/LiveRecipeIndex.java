@@ -193,14 +193,11 @@ public final class LiveRecipeIndex {
                 if (recipe.getOutputChance() < RecipeDefinition.CERTAIN) candidate.append(" chance=")
                     .append(recipe.getOutputChance() / 100.0)
                     .append('%');
-                if (machine.getFluidInput() != null) candidate.append(" fluid=")
-                    .append(machine.getFluidAmount())
-                    .append("mB ")
-                    .append(machine.getFluidInput());
-                if (machine.getFluidOutput() != null) candidate.append(" fluidOut=")
-                    .append(machine.getFluidOutputAmount())
-                    .append("mB ")
-                    .append(machine.getFluidOutput());
+                appendFluids(candidate, " fluid=", machine.getFluidInputs());
+                appendFluids(candidate, " fluidOut=", machine.getFluidOutputs());
+                if (machine.getHeat() > 0) candidate.append(" heat=")
+                    .append(machine.getHeat())
+                    .append('K');
                 if (recipe.getOutputContainer() != null) candidate.append(" into=")
                     .append(
                         recipe.getOutputContainer()
@@ -230,6 +227,18 @@ public final class LiveRecipeIndex {
             out.append(candidate);
         }
         return out.toString();
+    }
+
+    /** " fluid=144mB a+1000mB b" for the fluids, nothing without any. */
+    private static void appendFluids(StringBuilder out, String label, List<MachineRecipe.Fluid> fluids) {
+        for (int i = 0; i < fluids.size(); i++) out.append(i == 0 ? label : "+")
+            .append(
+                fluids.get(i)
+                    .getAmount())
+            .append("mB ")
+            .append(
+                fluids.get(i)
+                    .getName());
     }
 
     private void begin() {
@@ -431,36 +440,30 @@ public final class LiveRecipeIndex {
             if (found == null) return;
             ingredients.add(kept ? new IngredientRequirement(found.getAlternatives(), 1, false) : found);
         }
-        // A basic machine has one input and one output tank, and other special values mean low gravity or conditions
-        // out of reach.
-        FluidStack[] fluidInputs = fluidArrayField(recipe, "mFluidInputs");
-        FluidStack fluid = fluidInputs.length == 1 ? fluidInputs[0] : null;
-        FluidStack fluidOut = fluidOutputs.length == 1 ? fluidOutputs[0] : null;
+        // Several fluids need a multiblock's hatches, which the planner checks per machine. The blast furnace's special
+        // value is the coil heat it needs, a cleanroom has its own special value, and other special values mean low
+        // gravity or conditions out of reach.
+        List<MachineRecipe.Fluid> fluidsIn = fluids(fluidArrayField(recipe, "mFluidInputs"));
+        List<MachineRecipe.Fluid> fluidsOut = fluids(fluidOutputs);
         int special = intField(recipe, "mSpecialValue");
         boolean cleanroom = special == CLEANROOM_SPECIAL_VALUE;
-        boolean runnable = fluidInputs.length <= 1 && fluidOutputs.length <= 1
-            && validFluid(fluid) == (fluid != null)
-            && validFluid(fluidOut) == (fluidOut != null)
-            && (special == 0 || cleanroom)
+        int heat = BLAST_FURNACE.equals(currentGregTechMap) && special > 0 ? special : 0;
+        boolean runnable = fluidsIn != null && fluidsOut != null
+            && (special == 0 || heat > 0 || cleanroom)
             && !needsMoreThanAMachine(recipe);
-        String fluidName = runnable && fluid != null ? fluid.getFluid()
-            .getName() : null;
-        String fluidOutName = runnable && fluidOut != null ? fluidOut.getFluid()
-            .getName() : null;
         int[] chances = intArrayField(recipe, "mChances");
         MachineRecipe machine = new MachineRecipe(
             currentGregTechMap,
             intField(recipe, "mEUt"),
             intField(recipe, "mDuration"),
             circuit,
-            fluidName,
-            fluidName == null ? 0 : fluid.amount,
-            fluidOutName,
-            fluidOutName == null ? 0 : fluidOut.amount,
+            runnable ? fluidsIn : Collections.<MachineRecipe.Fluid>emptyList(),
+            runnable ? fluidsOut : Collections.<MachineRecipe.Fluid>emptyList(),
+            runnable ? heat : 0,
             cleanroom);
-        if (fluidName != null) {
-            Set<String> maps = fluidMaps.get(fluidName);
-            if (maps == null) fluidMaps.put(fluidName, maps = new HashSet<String>());
+        for (MachineRecipe.Fluid fluid : machine.getFluidInputs()) {
+            Set<String> maps = fluidMaps.get(fluid.getName());
+            if (maps == null) fluidMaps.put(fluid.getName(), maps = new HashSet<String>());
             maps.add(currentGregTechMap);
         }
         int sequence = gregTechRecipeCount++;
@@ -489,37 +492,55 @@ public final class LiveRecipeIndex {
                 chance);
             add(definition);
         }
-        if (fluidOutName == null) return;
-        // The fluid output is drawn into empty containers; a container fits when a whole number of them takes one
-        // craft's output, since the GUI fills only whole containers.
-        List<FluidContainer> fitting = containers.get(fluidOutName);
-        if (fitting == null) return;
-        int offered = 0;
-        for (FluidContainer container : fitting) {
-            if (offered >= MAX_OUTPUT_CONTAINERS) break;
-            if (fluidOut.amount % container.getCapacity() != 0) continue;
-            offered++;
-            add(
-                new RecipeDefinition(
-                    "gregtech:" + currentGregTechMap
-                        + ":"
-                        + sequence
-                        + ":fluid:"
-                        + container.getFilled()
-                            .canonical(),
-                    "gregtech_recipe_map",
-                    RecipeStation.GREGTECH,
-                    currentGregTechMap,
-                    container.getFilled(),
-                    fluidOut.amount / container.getCapacity(),
-                    ingredients,
-                    ingredients.size(),
-                    1,
-                    false,
-                    true,
-                    machine,
-                    container));
+        // Each fluid output is drawn into empty containers; a container fits when a whole number of them takes one
+        // craft's output, since the GUI fills only whole containers. The other fluids stay in the machine.
+        for (MachineRecipe.Fluid fluidOut : machine.getFluidOutputs()) {
+            List<FluidContainer> fitting = containers.get(fluidOut.getName());
+            if (fitting == null) continue;
+            int offered = 0;
+            for (FluidContainer container : fitting) {
+                if (offered >= MAX_OUTPUT_CONTAINERS) break;
+                if (fluidOut.getAmount() % container.getCapacity() != 0) continue;
+                offered++;
+                add(
+                    new RecipeDefinition(
+                        "gregtech:" + currentGregTechMap
+                            + ":"
+                            + sequence
+                            + ":fluid:"
+                            + container.getFilled()
+                                .canonical(),
+                        "gregtech_recipe_map",
+                        RecipeStation.GREGTECH,
+                        currentGregTechMap,
+                        container.getFilled(),
+                        fluidOut.getAmount() / container.getCapacity(),
+                        ingredients,
+                        ingredients.size(),
+                        1,
+                        false,
+                        true,
+                        machine,
+                        container));
+            }
         }
+    }
+
+    /** The GregTech map whose recipes' special value is the coil heat they need. */
+    static final String BLAST_FURNACE = "gt.recipe.blastfurnace";
+
+    /** The recipe's fluids, or null when one of them is missing its fluid or amount, which no machine could run. */
+    private static List<MachineRecipe.Fluid> fluids(FluidStack[] stacks) {
+        List<MachineRecipe.Fluid> fluids = new ArrayList<MachineRecipe.Fluid>(stacks.length);
+        for (FluidStack stack : stacks) {
+            if (!validFluid(stack)) return null;
+            fluids.add(
+                new MachineRecipe.Fluid(
+                    stack.getFluid()
+                        .getName(),
+                    stack.amount));
+        }
+        return fluids;
     }
 
     /**

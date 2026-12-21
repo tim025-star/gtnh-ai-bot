@@ -33,6 +33,8 @@ public final class CraftPlanner {
     /** Fuel cost of one smelt when no fuel is known. */
     private static final double UNKNOWN_FUEL = 0.25D;
     private static final int MAX_REPORTED_DEBTS = 5;
+    /** Multiblocks a failure names when none of a recipe map's can run the recipe. */
+    private static final int MAX_NAMED_MULTIBLOCKS = 2;
 
     /** What the bot can work with besides its stock: furnace fuels and the machines it can reach. */
     public static final class Context {
@@ -42,6 +44,8 @@ public final class CraftPlanner {
         private final Map<String, Long> cleanroomVoltage;
         private final Set<String> fluidSources;
         private final boolean hazardProof;
+        /** By recipe map. */
+        private final Map<String, List<MultiblockCapability>> multiblocks = new HashMap<String, List<MultiblockCapability>>();
 
         /**
          * @param machineVoltage for each recipe map a reachable machine runs, the highest EU/t such a machine accepts
@@ -61,17 +65,38 @@ public final class CraftPlanner {
          */
         public Context(List<Fuel> fuels, Map<String, Long> machineVoltage, Set<String> fluidSources,
             boolean hazardProof) {
-            this(fuels, machineVoltage, fluidSources, hazardProof, Collections.<String, Long>emptyMap());
+            this(
+                fuels,
+                machineVoltage,
+                fluidSources,
+                hazardProof,
+                Collections.<String, Long>emptyMap(),
+                Collections.<MultiblockCapability>emptyList());
         }
 
-        /** @param cleanroomVoltage like machineVoltage, for the machines inside a running cleanroom */
+        /**
+         * @param cleanroomVoltage like machineVoltage, for the machines inside a running cleanroom
+         * @param multiblocks      the GregTech multiblocks the bot may load, with what each can run
+         */
         public Context(List<Fuel> fuels, Map<String, Long> machineVoltage, Set<String> fluidSources,
-            boolean hazardProof, Map<String, Long> cleanroomVoltage) {
+            boolean hazardProof, Map<String, Long> cleanroomVoltage, List<MultiblockCapability> multiblocks) {
             this.fuels = fuels;
             this.machineVoltage = machineVoltage;
             this.fluidSources = fluidSources;
             this.hazardProof = hazardProof;
             this.cleanroomVoltage = cleanroomVoltage;
+            for (MultiblockCapability multiblock : multiblocks) {
+                List<MultiblockCapability> same = this.multiblocks.get(multiblock.getRecipeMap());
+                if (same == null)
+                    this.multiblocks.put(multiblock.getRecipeMap(), same = new ArrayList<MultiblockCapability>());
+                same.add(multiblock);
+            }
+        }
+
+        /** The multiblocks that run the recipe map. */
+        private List<MultiblockCapability> multiblocks(String recipeMap) {
+            List<MultiblockCapability> found = multiblocks.get(recipeMap);
+            return found == null ? Collections.<MultiblockCapability>emptyList() : found;
         }
     }
 
@@ -280,7 +305,12 @@ public final class CraftPlanner {
         if (machine == null) return true;
         Long voltage = (machine.needsCleanroom() ? budget.context.cleanroomVoltage : budget.context.machineVoltage)
             .get(machine.getRecipeMap());
-        return voltage != null && voltage.longValue() >= machine.getEuPerTick();
+        if (machine.fitsBasicMachine() && voltage != null && voltage.longValue() >= machine.getEuPerTick()) return true;
+        // The multiblock executor does not know whether a multiblock stands in a cleanroom.
+        if (machine.needsCleanroom()) return false;
+        for (MultiblockCapability multiblock : budget.context.multiblocks(machine.getRecipeMap()))
+            if (multiblock.refusal(recipe) == null) return true;
+        return false;
     }
 
     /** A machine recipe the bot could run if a machine of its map and voltage were reachable. */
@@ -298,11 +328,24 @@ public final class CraftPlanner {
         if (recipe.isExecutable() && recipe.getStation() == RecipeStation.FLUID_SOURCE)
             return "no reachable tank or sink holds " + recipe.getStationId();
         if (machine == null || !recipe.isExecutable())
-            return "the only recipes need several fluids, make several, need special conditions, or need a station"
-                + " the bot cannot run, such as "
+            return "the only recipes need special conditions, or need a station the bot cannot run, such as "
                 + recipe.getStationId();
+        // The multiblocks that could run the map name what keeps each from this recipe, such as cold coils.
+        StringBuilder refusals = new StringBuilder();
+        int named = 0;
+        for (MultiblockCapability multiblock : machine.needsCleanroom() ? Collections.<MultiblockCapability>emptyList()
+            : budget.context.multiblocks(machine.getRecipeMap())) {
+            if (named == MAX_NAMED_MULTIBLOCKS) break;
+            String refusal = multiblock.refusal(recipe);
+            if (refusal == null) continue;
+            refusals.append(named++ == 0 ? "the " : "; the ")
+                .append(multiblock.getName())
+                .append(' ')
+                .append(refusal);
+        }
+        if (named > 0) return refusals.toString();
         return "no reachable " + machine.getRecipeMap()
-            + " machine"
+            + (machine.fitsBasicMachine() ? " machine" : " multiblock")
             + (machine.needsCleanroom() ? " inside a running cleanroom" : "")
             + " accepting "
             + machine.getEuPerTick()

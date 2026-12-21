@@ -473,9 +473,8 @@ class CraftPlannerTest {
                     120,
                     100,
                     MachineRecipe.NO_CIRCUIT,
-                    null,
-                    0,
-                    null,
+                    Collections.<MachineRecipe.Fluid>emptyList(),
+                    Collections.<MachineRecipe.Fluid>emptyList(),
                     0,
                     true)));
         ResourceLedger resources = new ResourceLedger(stock(wafer, 1), emptyStock());
@@ -484,11 +483,18 @@ class CraftPlannerTest {
         List<CraftPlanner.Fuel> noFuel = new ArrayList<CraftPlanner.Fuel>();
         java.util.Set<String> noSources = Collections.<String>emptySet();
         Map<String, Long> noCleanroom = new HashMap<String, Long>();
+        List<MultiblockCapability> noMultiblocks = Collections.emptyList();
 
-        CraftPlan outside = planner(catalog)
-            .plan(chip, 1, resources, new CraftPlanner.Context(noFuel, mv, noSources, false, noCleanroom));
-        CraftPlan inside = planner(catalog)
-            .plan(chip, 1, resources, new CraftPlanner.Context(noFuel, noCleanroom, noSources, false, mv));
+        CraftPlan outside = planner(catalog).plan(
+            chip,
+            1,
+            resources,
+            new CraftPlanner.Context(noFuel, mv, noSources, false, noCleanroom, noMultiblocks));
+        CraftPlan inside = planner(catalog).plan(
+            chip,
+            1,
+            resources,
+            new CraftPlanner.Context(noFuel, noCleanroom, noSources, false, mv, noMultiblocks));
 
         assertFalse(outside.isFeasible());
         assertTrue(
@@ -607,6 +613,170 @@ class CraftPlannerTest {
                 .get(0)
                 .getRecipe()
                 .getStation());
+    }
+
+    @Test
+    void runsARecipeOfSeveralFluidsOnlyInAMultiblockWithAHatchForEach() {
+        String reactor = "gt.recipe.largechemicalreactor";
+        StackKey product = key("test:product");
+        RecipeCatalog catalog = new RecipeCatalog();
+        catalog.add(
+            new RecipeDefinition(
+                "react",
+                "test",
+                RecipeStation.GREGTECH,
+                reactor,
+                product,
+                1,
+                Arrays.asList(ingredient(PLANK, 1)),
+                1,
+                1,
+                false,
+                true,
+                new MachineRecipe(
+                    reactor,
+                    30,
+                    100,
+                    MachineRecipe.NO_CIRCUIT,
+                    Arrays.asList(new MachineRecipe.Fluid("hydrogen", 1000), new MachineRecipe.Fluid("oxygen", 1000)),
+                    Collections.<MachineRecipe.Fluid>emptyList(),
+                    0,
+                    false)));
+        Map<StackKey, Integer> chests = new HashMap<StackKey, Integer>();
+        for (String fluid : Arrays.asList("hydrogen", "oxygen")) {
+            StackKey cell = key("test:" + fluid + "_cell");
+            chests.put(cell, Integer.valueOf(2));
+            catalog.add(
+                new RecipeDefinition(
+                    "pour-" + fluid,
+                    "test",
+                    RecipeStation.FLUID_CONTAINER,
+                    "fluid container",
+                    Fluids.bulk(fluid),
+                    1000,
+                    Arrays.asList(ingredient(cell, 1)),
+                    1,
+                    1,
+                    false,
+                    true));
+        }
+        ResourceLedger resources = new ResourceLedger(stock(PLANK, 2), chests);
+        List<CraftPlanner.Fuel> noFuel = new ArrayList<CraftPlanner.Fuel>();
+        Map<String, Long> basicReactor = new HashMap<String, Long>();
+        basicReactor.put(reactor, Long.valueOf(32L));
+        MultiblockCapability oneHatch = new MultiblockCapability(
+            "Large Chemical Reactor at 1,2,3",
+            reactor,
+            128L,
+            4,
+            1,
+            1,
+            true,
+            -1,
+            null);
+        MultiblockCapability twoHatches = new MultiblockCapability(
+            "Large Chemical Reactor at 4,5,6",
+            reactor,
+            128L,
+            4,
+            2,
+            1,
+            true,
+            -1,
+            null);
+
+        CraftPlan basicOnly = planner(catalog)
+            .plan(product, 2, resources, new CraftPlanner.Context(noFuel, basicReactor));
+        CraftPlan tooFewHatches = planner(catalog).plan(
+            product,
+            2,
+            resources,
+            new CraftPlanner.Context(
+                noFuel,
+                basicReactor,
+                Collections.<String>emptySet(),
+                false,
+                Collections.<String, Long>emptyMap(),
+                Arrays.asList(oneHatch)));
+        CraftPlan plan = planner(catalog).plan(
+            product,
+            2,
+            resources,
+            new CraftPlanner.Context(
+                noFuel,
+                basicReactor,
+                Collections.<String>emptySet(),
+                false,
+                Collections.<String, Long>emptyMap(),
+                Arrays.asList(twoHatches)));
+
+        assertFalse(basicOnly.isFeasible());
+        assertTrue(
+            tooFewHatches.getFailure()
+                .contains("the Large Chemical Reactor at 1,2,3 has 1 input hatches; the recipe needs 2"));
+        assertTrue(plan.isFeasible());
+        assertTrue(hasChestWithdrawal(plan, key("test:hydrogen_cell"), 2));
+        assertTrue(hasChestWithdrawal(plan, key("test:oxygen_cell"), 2));
+    }
+
+    @Test
+    void namesCoilsTooColdForABlastFurnaceRecipe() {
+        String blast = "gt.recipe.blastfurnace";
+        StackKey ingot = key("test:steel_ingot");
+        RecipeCatalog catalog = new RecipeCatalog();
+        catalog.add(
+            new RecipeDefinition(
+                "steel",
+                "test",
+                RecipeStation.GREGTECH,
+                blast,
+                ingot,
+                1,
+                Arrays.asList(ingredient(PLANK, 1)),
+                1,
+                1,
+                false,
+                true,
+                new MachineRecipe(
+                    blast,
+                    120,
+                    500,
+                    MachineRecipe.NO_CIRCUIT,
+                    Collections.<MachineRecipe.Fluid>emptyList(),
+                    Collections.<MachineRecipe.Fluid>emptyList(),
+                    1000,
+                    false)));
+        ResourceLedger resources = new ResourceLedger(stock(PLANK, 1), emptyStock());
+        List<CraftPlanner.Fuel> noFuel = new ArrayList<CraftPlanner.Fuel>();
+        Map<String, Long> noMachines = new HashMap<String, Long>();
+
+        CraftPlan cold = planner(catalog).plan(
+            ingot,
+            1,
+            resources,
+            new CraftPlanner.Context(
+                noFuel,
+                noMachines,
+                Collections.<String>emptySet(),
+                false,
+                Collections.<String, Long>emptyMap(),
+                Arrays.asList(new MultiblockCapability("EBF at 0,0,0", blast, 512L, 4, 0, 0, true, 901, null))));
+        CraftPlan hot = planner(catalog).plan(
+            ingot,
+            1,
+            resources,
+            new CraftPlanner.Context(
+                noFuel,
+                noMachines,
+                Collections.<String>emptySet(),
+                false,
+                Collections.<String, Long>emptyMap(),
+                Arrays.asList(new MultiblockCapability("EBF at 0,0,0", blast, 512L, 4, 0, 0, true, 1801, null))));
+
+        assertTrue(
+            cold.getFailure()
+                .contains("the EBF at 0,0,0 has coils reaching 901 K; the recipe needs 1000 K"));
+        assertTrue(hot.isFeasible());
     }
 
     @Test

@@ -1,19 +1,44 @@
 package dev.nottambok.gtnhaibot.client.crafting;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
 /** What a GregTech recipe asks of the machine that runs it. */
 public final class MachineRecipe {
 
     /** No programmed circuit is required. */
     public static final int NO_CIRCUIT = -1;
 
+    /** A fluid a recipe drains or makes, and how many millibuckets of it one craft moves. */
+    public static final class Fluid {
+
+        private final String name;
+        private final int amount;
+
+        public Fluid(String name, int amount) {
+            if (name == null || amount < 1) throw new IllegalArgumentException("fluid amounts must be positive");
+            this.name = name;
+            this.amount = amount;
+        }
+
+        /** The fluid's registry name. */
+        public String getName() {
+            return name;
+        }
+
+        public int getAmount() {
+            return amount;
+        }
+    }
+
     private final String recipeMap;
     private final int euPerTick;
     private final int durationTicks;
     private final int circuit;
-    private final String fluidInput;
-    private final int fluidAmount;
-    private final String fluidOutput;
-    private final int fluidOutputAmount;
+    private final List<Fluid> fluidInputs;
+    private final List<Fluid> fluidOutputs;
+    private final int heat;
     private final boolean cleanroom;
 
     public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit) {
@@ -32,27 +57,28 @@ public final class MachineRecipe {
             euPerTick,
             durationTicks,
             circuit,
-            fluidInput,
-            fluidAmount,
-            fluidOutput,
-            fluidOutputAmount,
+            fluidInput == null ? Collections.<Fluid>emptyList()
+                : Collections.singletonList(new Fluid(fluidInput, fluidAmount)),
+            fluidOutput == null ? Collections.<Fluid>emptyList()
+                : Collections.singletonList(new Fluid(fluidOutput, fluidOutputAmount)),
+            0,
             false);
     }
 
-    /** @param cleanroom whether the machine must stand inside a running cleanroom */
-    public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit, String fluidInput,
-        int fluidAmount, String fluidOutput, int fluidOutputAmount, boolean cleanroom) {
+    /**
+     * @param heat      the coil heat in kelvin the machine must reach, as the blast furnace asks; 0 for none
+     * @param cleanroom whether the machine must stand inside a running cleanroom
+     */
+    public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit, List<Fluid> fluidInputs,
+        List<Fluid> fluidOutputs, int heat, boolean cleanroom) {
         if (recipeMap == null || recipeMap.length() == 0) throw new IllegalArgumentException("recipe map required");
-        if (fluidInput != null && fluidAmount < 1 || fluidOutput != null && fluidOutputAmount < 1)
-            throw new IllegalArgumentException("fluid amounts must be positive");
         this.recipeMap = recipeMap;
         this.euPerTick = euPerTick;
         this.durationTicks = durationTicks;
         this.circuit = circuit;
-        this.fluidInput = fluidInput;
-        this.fluidAmount = fluidInput == null ? 0 : fluidAmount;
-        this.fluidOutput = fluidOutput;
-        this.fluidOutputAmount = fluidOutput == null ? 0 : fluidOutputAmount;
+        this.fluidInputs = Collections.unmodifiableList(new ArrayList<Fluid>(fluidInputs));
+        this.fluidOutputs = Collections.unmodifiableList(new ArrayList<Fluid>(fluidOutputs));
+        this.heat = Math.max(0, heat);
         this.cleanroom = cleanroom;
     }
 
@@ -74,23 +100,54 @@ public final class MachineRecipe {
         return circuit;
     }
 
-    /** The registry name of the fluid one craft drains from the machine's input tank, or null. */
+    /** Every fluid one craft drains, in the recipe's order. */
+    public List<Fluid> getFluidInputs() {
+        return fluidInputs;
+    }
+
+    /** Every fluid one craft makes, in the recipe's order. */
+    public List<Fluid> getFluidOutputs() {
+        return fluidOutputs;
+    }
+
+    /** The coil heat in kelvin the machine must reach, or 0 when the recipe needs none. */
+    public int getHeat() {
+        return heat;
+    }
+
+    /**
+     * Whether a single-block basic machine can run it: one input and one output tank at most, and no heat. Anything
+     * more needs a multiblock's hatches and coils.
+     */
+    public boolean fitsBasicMachine() {
+        return fluidInputs.size() <= 1 && fluidOutputs.size() <= 1 && heat == 0;
+    }
+
+    /** The registry name of the first fluid one craft drains, or null; a basic machine's only one. */
     public String getFluidInput() {
-        return fluidInput;
+        return fluidInputs.isEmpty() ? null
+            : fluidInputs.get(0)
+                .getName();
     }
 
     /** Millibuckets of {@link #getFluidInput()} one craft drains. */
     public int getFluidAmount() {
-        return fluidAmount;
+        return fluidInputs.isEmpty() ? 0
+            : fluidInputs.get(0)
+                .getAmount();
     }
 
-    /** The fluid one craft puts in the machine's output tank, or null. */
+    /** The first fluid one craft makes, or null; a basic machine's only one. */
     public String getFluidOutput() {
-        return fluidOutput;
+        return fluidOutputs.isEmpty() ? null
+            : fluidOutputs.get(0)
+                .getName();
     }
 
     public int getFluidOutputAmount() {
-        return fluidOutputAmount;
+        return fluidOutputs.isEmpty() ? 0
+            : fluidOutputs.get(0)
+                .getAmount();
     }
 
     /**
