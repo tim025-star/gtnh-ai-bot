@@ -11,7 +11,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -19,21 +21,30 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.PriorityQueue;
 import java.util.Properties;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 
 import net.minecraft.block.Block;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.EntityClientPlayerMP;
+import net.minecraft.client.gui.GuiMainMenu;
 import net.minecraft.client.gui.inventory.GuiChest;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.entity.item.EntityItem;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.inventory.Container;
+import net.minecraft.inventory.ContainerFurnace;
 import net.minecraft.inventory.ContainerPlayer;
 import net.minecraft.inventory.ContainerWorkbench;
 import net.minecraft.inventory.IInventory;
@@ -42,76 +53,268 @@ import net.minecraft.inventory.InventoryLargeChest;
 import net.minecraft.inventory.Slot;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
+import net.minecraft.network.play.client.C07PacketPlayerDigging;
+import net.minecraft.network.play.client.C08PacketPlayerBlockPlacement;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.tileentity.TileEntityChest;
+import net.minecraft.tileentity.TileEntityFurnace;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.Vec3;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraftforge.common.util.ForgeDirection;
+import net.minecraftforge.fluids.FluidContainerRegistry;
+import net.minecraftforge.fluids.FluidStack;
+import net.minecraftforge.fluids.FluidTankInfo;
+import net.minecraftforge.fluids.IFluidContainerItem;
+import net.minecraftforge.fluids.IFluidHandler;
+import net.minecraftforge.oredict.OreDictionary;
+
+import org.lwjgl.input.Keyboard;
+import org.lwjgl.input.Mouse;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+import cpw.mods.fml.common.gameevent.InputEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
+import dev.nottambok.gtnhaibot.client.StorageMemory.ChestKey;
 import dev.nottambok.gtnhaibot.client.actions.TrackedAction;
 import dev.nottambok.gtnhaibot.client.crafting.CraftPlan;
 import dev.nottambok.gtnhaibot.client.crafting.CraftPlanner;
+import dev.nottambok.gtnhaibot.client.crafting.FluidContainer;
+import dev.nottambok.gtnhaibot.client.crafting.Fluids;
+import dev.nottambok.gtnhaibot.client.crafting.Hazards;
 import dev.nottambok.gtnhaibot.client.crafting.IngredientRequirement;
 import dev.nottambok.gtnhaibot.client.crafting.LiveRecipeIndex;
+import dev.nottambok.gtnhaibot.client.crafting.MachineRecipe;
 import dev.nottambok.gtnhaibot.client.crafting.RecipeDefinition;
+import dev.nottambok.gtnhaibot.client.crafting.RecipeStation;
 import dev.nottambok.gtnhaibot.client.crafting.ResourceLedger;
 import dev.nottambok.gtnhaibot.client.crafting.StackKey;
+import dev.nottambok.gtnhaibot.client.machines.GregTechMachines;
+import dev.nottambok.gtnhaibot.client.navigation.GridPathfinder.Goal;
+import dev.nottambok.gtnhaibot.client.navigation.GridPathfinder.Pos;
+import dev.nottambok.gtnhaibot.client.navigation.PlayerNavigator;
 
 public class ClientBotController {
 
-    private static final int PATH_RECALC_TICKS = 12;
-    private static final int MAX_PATH_NODES = 4096;
-    private static final int MAX_INTERACTION_MOVE_TICKS = 600;
+    private static final int MAX_BREAK_TICKS = 600;
+
+    private static final int MAX_DIG_CONFIRM_TICKS = 40;
+
+    private static final int DIG_FACE = 1;
+    private static final int MAX_OPEN_WAIT_TICKS = 200;
+    private static final int MAX_SYNC_WAIT_TICKS = 400;
+    /** A smelt takes 200 ticks, so a furnace whose cook progress and input stand still this long has stopped. */
+    private static final int FURNACE_STALL_TICKS = 300;
+    /** Idle ticks a machine may show beyond twice its recipe time before the step is called stalled. */
+    private static final int MACHINE_STALL_TICKS = 300;
+    private static final int MACHINE_CIRCUIT_WAIT_TICKS = 40;
+    /** A loaded machine that has not started by then is unpowered, switched off, or knows another recipe. */
+    private static final int MACHINE_START_TICKS = 100;
+    private static final int MACHINE_SYNC_TICKS = 5;
+    private static final int MACHINE_SCAN_INTERVAL_TICKS = 40;
+    private static final int RECIPE_INDEX_CHECK_TICKS = 200;
+    private static final int MAX_SNAPSHOT_MACHINES = 30;
+    private static final int PLAN_MAX_NODES = 400000;
+    private static final int PLAN_MAX_DEPTH = 24;
+    private static final long PLAN_MAX_MILLIS = 4000L;
+    /**
+     * Fuels the bot may burn, cheapest first, by registry id or ore-dictionary name. Anything else that burns (chests,
+     * tools, wooden machines) stays out of the furnace.
+     */
+    private static final String[] FURNACE_FUELS = { "minecraft:coal", "fuelCoke", "plankWood", "logWood", "stickWood",
+        "minecraft:coal_block", "blockCoal" };
     private static final String GOAL_FILE = "config/gtnh-ai-bot-goals.properties";
-    private static final String CHEST_CACHE_FILE = "config/gtnh-ai-bot-chest-cache.tsv";
+    private static final String CONFIG_DIR = "config";
     private static final int CHEST_SCAN_RADIUS_CHUNKS = 3;
     private static final int CHEST_DISCOVERY_INTERVAL_TICKS = 200;
     private static final int CHEST_OPEN_REFRESH_INTERVAL_TICKS = 8;
-    private static final int CHEST_CACHE_SAVE_INTERVAL_TICKS = 200;
-    private static final boolean LOAD_CHEST_CACHE_FROM_DISK = false;
+    private static final int STORAGE_SAVE_INTERVAL_TICKS = 200;
+    /** Unscanned chests farther than this are left for a later craft; known contents are used from any distance. */
+    private static final int STORAGE_SCAN_RANGE = 64;
+    /**
+     * A storage scan round opens at most this many chests, for at most this long, then plans again; a craft scans at
+     * most {@link #MAX_SCAN_ROUNDS} rounds.
+     */
+    private static final int MAX_SCAN_CHESTS = 12;
+    private static final long MAX_SCAN_MILLIS = 90000L;
+    private static final int MAX_SCAN_ROUNDS = 8;
+    /** Times a craft may replan because remembered storage turned out different. */
+    private static final int MAX_STORAGE_REPLANS = 3;
+    /** Chests a craft tries when storing away items its plan does not use. */
+    private static final int MAX_STASH_CHESTS = 6;
+    /** Machines a craft opens to read their tanks when its plan lacks a fluid. */
+    private static final int MAX_TANK_SURVEY = 8;
+    /** Ticks to wait for a pour to sync back to the open GUI, and pours that may fail before the step does. */
+    /** The longest a fluid move waits for its result to show before it counts as having done nothing. */
+    private static final int FLUID_WAIT_TICKS = 20;
+    private static final int MAX_POUR_FAILURES = 3;
+    private static final String SINK_CLASS = "net.blay09.mods.cookingforblockheads.tile.TileSink";
+    /** Tanks whose right-click fills the held container: BuildCraft (and Iron Tanks) and Railcraft tanks, and sinks. */
+    private static final String[] FLUID_SOURCE_CLASSES = { "buildcraft.factory.TileTank",
+        "mods.railcraft.common.blocks.machine.TileTank", SINK_CLASS };
+    /** Food items fetched to restock the reserve, and the trip length that calls for a reserve. */
+    private static final int FOOD_FETCH_ITEMS = 8;
+    private static final int LONG_TRIP_BLOCKS = 64;
     private static final int BLOCK_SCAN_RADIUS_CHUNKS = 3;
     private static final int BLOCK_SCAN_INTERVAL_TICKS = 20;
     private static final int MAX_BLOCK_QUERY_RESULTS = 40;
+    private static final int MAX_SNAPSHOT_BLOCKS = 40;
+    private static final int MAX_SNAPSHOT_CHESTS = 8;
+    private static final int COMMAND_REPLY_TICKS = 10;
+    /** Beyond the food's eating time, how long the server's answer may take. */
+    private static final int EAT_LATENCY_TICKS = 40;
+    /** Least hunger a food in storage must restore now to be worth fetching. */
+    private static final int MIN_FETCH_HUNGER = 2;
+    private static final int DROP_SPAWN_TICKS = 10;
+    private static final int MAX_COLLECT_TICKS = 200;
+    private static final double DROP_SEARCH_RADIUS = 4.0D;
+    private static final int AUTO_EAT_RETRY_TICKS = 200;
+    private static final long COMPANION_IDLE_MS = 60000L;
+    /** How long without keyboard or mouse input before a bot the companion has used counts as unattended. */
+    private static final long HUMAN_IDLE_MS = 60000L;
     private static final String COLD_CHUNK_CACHE_FILE = "config/gtnh-ai-bot-chunk-cold-cache.tsv";
     private static final int COLD_CHUNK_CACHE_SAVE_INTERVAL_TICKS = 200;
     private static final int MAX_COLD_CONTEXT_LINES = 40;
 
-    private final Queue<ClientTask> tasks = new ArrayDeque<ClientTask>();
-    private final LiveRecipeIndex recipeIndex = new LiveRecipeIndex();
+    private final Deque<ClientTask> tasks = new ArrayDeque<ClientTask>();
+    private LiveRecipeIndex recipeIndex = new LiveRecipeIndex();
+    private final ItemSearch itemSearch = new ItemSearch();
+    /** Plans take seconds in a large pack, so they run off the client thread, one at a time. */
+    private final ExecutorService planningThread = Executors.newSingleThreadExecutor(new ThreadFactory() {
+
+        @Override
+        public Thread newThread(Runnable runnable) {
+            Thread thread = new Thread(runnable, "GTNH AI Bot planner");
+            thread.setDaemon(true);
+            return thread;
+        }
+    });
+    /** GregTech machines near the player, refreshed on the client thread and read by the bridge. */
+    private volatile List<GregTechMachines.Machine> machines = Collections.emptyList();
+    /** Tanks and sinks near the player that fill a held container on right-click. */
+    private List<FluidSource> fluidSources = Collections.emptyList();
+    /** GregTech storage tanks near the player; what they hold is read from their GUI into {@link #machineTanks}. */
+    private List<BlockPos> storageTanks = Collections.emptyList();
+    /** Whether a tile entity class is one of {@link #FLUID_SOURCE_CLASSES} or extends one. */
+    private final Map<Class<?>, Boolean> fluidSourceClasses = new HashMap<Class<?>, Boolean>();
+    private int machineScanCooldown;
+    private int recipeIndexCheckCooldown;
+    /** Input tanks of machines whose GUI the bot opened on this server; the client sees them only through the GUI. */
+    private final Map<BlockPos, TankReading> machineTanks = new HashMap<BlockPos, TankReading>();
+    /** The dimension {@link #machineTanks} positions are in. */
+    private int tankDimension;
     private final Map<String, TrackedAction> trackedActions = new LinkedHashMap<String, TrackedAction>();
-    private Queue<BlockPos> currentPath = new ArrayDeque<BlockPos>();
-    private final Map<ChestKey, ChestSnapshot> chestCache = new HashMap<ChestKey, ChestSnapshot>();
-    private final Map<String, Integer> cachedItemTotals = new HashMap<String, Integer>();
+    private final PlayerNavigator navigator = new PlayerNavigator();
+    private final ContainerSync containerSync = new ContainerSync();
+    private final ChatLog chatLog = new ChatLog();
+    private final boolean serverCommandsAllowed;
+    /** When the companion last sent an action; the bot counts as unattended for a while after it. */
+    private volatile long lastCompanionActionMs;
+    /** Whether the companion has driven the player since the game started. */
+    private volatile boolean companionUsed;
+    /** When a person last pressed a key or used the mouse in this client. */
+    private long lastHumanInputMs;
+    /** The last safety disconnect, kept for the companion until it sends an action while connected again. */
+    private volatile JsonObject lastInterruption;
+    /** Whether the last client tick ran in a world. */
+    private boolean inWorld;
+    private int autoEatCooldown;
+    /** The chests of the current server; switched when the client joins another server or world. */
+    private StorageMemory storage = new StorageMemory(null);
+    private String storageServer;
     private final Map<ChunkKey, ChunkBlockCache> nearbyChunkBlockCache = new HashMap<ChunkKey, ChunkBlockCache>();
     private final Map<ChunkKey, ChunkBlockCache> coldChunkBlockCache = new HashMap<ChunkKey, ChunkBlockCache>();
     private final Map<String, List<BlockPos>> nearbyBlockIndex = new HashMap<String, List<BlockPos>>();
     private final Map<String, List<BlockPos>> coldBlockIndex = new HashMap<String, List<BlockPos>>();
     private final Set<ChunkKey> pendingChunkRefresh = new HashSet<ChunkKey>();
     private final Queue<FutureTask<String>> apiCalls = new ConcurrentLinkedQueue<FutureTask<String>>();
-    private BlockPos lastGoal;
-    private int pathRecalcCounter;
     private int chestScanCooldown;
     private int chestOpenRefreshCooldown;
-    private int chestCacheSaveCooldown;
+    private int storageSaveCooldown;
     private int blockScanCooldown;
     private int coldChunkCacheSaveCooldown;
     private int lastBlockCacheDim = Integer.MIN_VALUE;
-    private boolean chestCacheLoaded;
-    private boolean chestCacheDirty;
     private boolean coldChunkCacheLoaded;
     private boolean coldChunkCacheDirty;
     private final Properties goals = new Properties();
     private boolean goalsLoaded;
     private String controlSource = "idle";
     private long controlRevision;
+
+    public ClientBotController() {
+        this(false);
+    }
+
+    public ClientBotController(boolean serverCommandsAllowed) {
+        this.serverCommandsAllowed = serverCommandsAllowed;
+    }
+
+    private void markCompanionAction() {
+        lastCompanionActionMs = System.currentTimeMillis();
+        companionUsed = true;
+        // An action queued while still disconnected must not hide why the bot left.
+        if (inWorld) lastInterruption = null;
+    }
+
+    /** The companion is driving the player: it has queued work, or sent an action recently (it may be planning). */
+    private synchronized boolean companionInControl() {
+        for (ClientTask task : tasks) if (task.actionId != null) return true;
+        return System.currentTimeMillis() - lastCompanionActionMs < COMPANION_IDLE_MS;
+    }
+
+    /**
+     * No one is watching out for the player: the companion is driving it, or it used the bot and nobody has touched the
+     * keyboard or mouse since. A bot left idle after a task still needs protecting.
+     */
+    static boolean unattended(boolean companionInControl, boolean companionUsed, long sinceHumanInputMs) {
+        return companionInControl || companionUsed && sinceHumanInputMs >= HUMAN_IDLE_MS;
+    }
+
+    /** Mouse look and clicks outside a GUI arrive only as events, so polling would miss them. */
+    @SubscribeEvent
+    public void onMouseInput(InputEvent.MouseInputEvent event) {
+        lastHumanInputMs = System.currentTimeMillis();
+    }
+
+    private void pollHumanInput() {
+        boolean pressed = Mouse.isButtonDown(0) || Mouse.isButtonDown(1) || Mouse.isButtonDown(2);
+        for (int key = 1; !pressed && key < Keyboard.KEYBOARD_SIZE; key++) pressed = Keyboard.isKeyDown(key);
+        if (pressed) lastHumanInputMs = System.currentTimeMillis();
+    }
+
+    public ContainerSync getContainerSync() {
+        return containerSync;
+    }
+
+    public ChatLog getChatLog() {
+        return chatLog;
+    }
+
+    public boolean areServerCommandsAllowed() {
+        return serverCommandsAllowed;
+    }
+
+    /** Queues a slash command to be sent as the player; it completes with the server's chat reply. */
+    public synchronized String enqueueServerCommand(String actionId, String command) {
+        TrackedAction existing = trackedActions.get(actionId);
+        if (existing != null) return actionResponse(existing);
+        TrackedAction action = new TrackedAction(actionId, "command");
+        recordAction(action);
+        markCompanionAction();
+        ClientTask task = ClientTask.serverCommand(command);
+        task.actionId = actionId;
+        tasks.add(task);
+        controlSource = "web";
+        controlRevision++;
+        return actionResponse(action);
+    }
 
     public synchronized String enqueue(String commandLine) {
         ParsedCommand parsed = parse(commandLine);
@@ -137,6 +340,7 @@ public class ClientBotController {
         if (parsed.error != null) throw new IllegalArgumentException(parsed.error);
         TrackedAction action = new TrackedAction(actionId, actionType);
         recordAction(action);
+        markCompanionAction();
         if (parsed.task == null) {
             action.complete("Action completed");
         } else {
@@ -153,6 +357,7 @@ public class ClientBotController {
         if (existing != null) return actionResponse(existing);
         TrackedAction action = new TrackedAction(actionId, actionType);
         recordAction(action);
+        markCompanionAction();
         if ("selectItem".equals(actionType) && !result.startsWith("HELD ")) action.fail(result);
         else action.complete(result);
         return actionResponse(action);
@@ -179,10 +384,16 @@ public class ClientBotController {
     }
 
     public synchronized String enqueueFromGame(String commandLine) {
+        ParsedCommand parsed = parse(commandLine);
+        // Informational commands (status, diagnose, refresh) and invalid input reply without taking control.
+        if (parsed.error != null) return parsed.error;
         stopAll();
-        controlSource = "game";
-        controlRevision++;
-        return enqueue(commandLine);
+        if (parsed.task != null) {
+            tasks.add(parsed.task);
+            controlSource = "game";
+            controlRevision++;
+        }
+        return "QUEUED";
     }
 
     public synchronized String prompt(String prompt) {
@@ -218,9 +429,7 @@ public class ClientBotController {
             if (action != null) action.cancel("Stopped by user");
         }
         tasks.clear();
-        currentPath.clear();
-        lastGoal = null;
-        pathRecalcCounter = 0;
+        navigator.reset();
         controlSource = "idle";
         controlRevision++;
     }
@@ -264,12 +473,23 @@ public class ClientBotController {
             TrackedAction activeAction = trackedAction(activeTask);
             if (activeAction != null) root.add("activeAction", activeAction.toJson());
         }
+        if (lastInterruption != null) root.add("lastInterruption", lastInterruption);
         if (!connected) return root.toString();
         root.addProperty("player", mc.thePlayer.getCommandSenderName());
         root.addProperty("x", MathHelper.floor_double(mc.thePlayer.posX));
-        root.addProperty("y", MathHelper.floor_double(mc.thePlayer.posY));
+        root.addProperty("y", MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D));
         root.addProperty("z", MathHelper.floor_double(mc.thePlayer.posZ));
         root.addProperty("dimension", mc.theWorld.provider.dimensionId);
+        root.addProperty("gameMode", mc.playerController.isInCreativeMode() ? "creative" : "survival");
+        root.addProperty("serverCommands", serverCommandsAllowed);
+        root.addProperty("health", Math.round(mc.thePlayer.getHealth() * 10.0F) / 10.0F);
+        root.addProperty(
+            "food",
+            mc.thePlayer.getFoodStats()
+                .getFoodLevel());
+        root.add("hostiles", Survival.hostilesJson(mc.thePlayer, mc.theWorld));
+        long dayTime = mc.theWorld.getWorldTime() % 24000L;
+        root.addProperty("isNight", dayTime >= 13000L && dayTime < 23000L);
         JsonArray inventory = new JsonArray();
         for (int i = 0; i < mc.thePlayer.inventory.mainInventory.length; i++) {
             ItemStack stack = mc.thePlayer.inventory.mainInventory[i];
@@ -279,10 +499,313 @@ public class ClientBotController {
             item.addProperty("item", stackKey(stack));
             item.addProperty("damage", stack.getItemDamage());
             item.addProperty("count", stack.stackSize);
+            item.addProperty("name", stack.getDisplayName());
             inventory.add(item);
         }
         root.add("inventory", inventory);
+        root.addProperty("heldSlot", mc.thePlayer.inventory.currentItem);
+        if (mc.objectMouseOver != null && mc.objectMouseOver.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK) {
+            int x = mc.objectMouseOver.blockX, y = mc.objectMouseOver.blockY, z = mc.objectMouseOver.blockZ;
+            root.add(
+                "lookingAt",
+                blockJson(blockKey(mc.theWorld.getBlock(x, y, z), mc.theWorld.getBlockMetadata(x, y, z)), x, y, z));
+        }
+        root.add("nearbyBlocks", nearbyBlocksJson(mc.thePlayer));
+        root.add("storage", storageJson(mc.thePlayer));
+        root.add("storageSummary", storage.summaryJson(System.currentTimeMillis()));
+        root.add("machines", machinesJson(mc.thePlayer));
         return root.toString();
+    }
+
+    /**
+     * GregTech machines near the bot, one entry per kind, nearest kinds first, so a base with hundreds of machines
+     * stays readable. Operable machines are the single-block ones the bot can load and empty.
+     */
+    private JsonArray machinesJson(final EntityClientPlayerMP player) {
+        List<GregTechMachines.Machine> sorted = new ArrayList<GregTechMachines.Machine>(machines);
+        sorted.sort(new Comparator<GregTechMachines.Machine>() {
+
+            @Override
+            public int compare(GregTechMachines.Machine left, GregTechMachines.Machine right) {
+                return Double.compare(
+                    distSq(player, new BlockPos(left.x, left.y, left.z)),
+                    distSq(player, new BlockPos(right.x, right.y, right.z)));
+            }
+        });
+        Map<String, JsonObject> groups = new LinkedHashMap<String, JsonObject>();
+        for (GregTechMachines.Machine machine : sorted) {
+            JsonObject group = groups.get(machine.name);
+            if (group == null) {
+                if (groups.size() >= MAX_SNAPSHOT_MACHINES) continue;
+                group = new JsonObject();
+                group.addProperty("name", machine.name);
+                group.addProperty("nearest", machine.x + "," + machine.y + "," + machine.z);
+                group.addProperty("maxEuPerTick", machine.voltage);
+                JsonArray maps = new JsonArray();
+                for (String map : machine.recipeMaps) maps.add(new JsonPrimitive(map));
+                group.add("recipeMaps", maps);
+                group.addProperty("count", 0);
+                group.addProperty("usable", 0);
+                group.addProperty("active", 0);
+                groups.put(machine.name, group);
+            }
+            group.addProperty(
+                "count",
+                group.get("count")
+                    .getAsInt() + 1);
+            if (machine.operable) group.addProperty(
+                "usable",
+                group.get("usable")
+                    .getAsInt() + 1);
+            if (machine.active) group.addProperty(
+                "active",
+                group.get("active")
+                    .getAsInt() + 1);
+        }
+        JsonArray out = new JsonArray();
+        for (JsonObject group : groups.values()) out.add(group);
+        return out;
+    }
+
+    /** For each recipe map, the highest EU/t a reachable machine the bot can operate accepts. */
+    /** The highest voltage among the usable machines of each recipe map, leaving out those a craft found unusable. */
+    private Map<String, Long> machineVoltage(Set<BlockPos> unusable) {
+        Map<String, Long> voltage = new HashMap<String, Long>();
+        for (GregTechMachines.Machine machine : machines) {
+            if (!machine.operable || unusable.contains(new BlockPos(machine.x, machine.y, machine.z))) continue;
+            for (String map : machine.recipeMaps) {
+                Long current = voltage.get(map);
+                if (current == null || current.longValue() < machine.voltage)
+                    voltage.put(map, Long.valueOf(machine.voltage));
+            }
+        }
+        return voltage;
+    }
+
+    private void scanNearbyMachines(Minecraft mc) {
+        if (mc.theWorld == null || mc.thePlayer == null) return;
+        int playerChunkX = MathHelper.floor_double(mc.thePlayer.posX) >> 4;
+        int playerChunkZ = MathHelper.floor_double(mc.thePlayer.posZ) >> 4;
+        List<GregTechMachines.Machine> found = new ArrayList<GregTechMachines.Machine>();
+        List<FluidSource> sources = new ArrayList<FluidSource>();
+        List<BlockPos> tanks = new ArrayList<BlockPos>();
+        // What was seen outside this scan's area is kept: searching far chests must not make the base's machines
+        // vanish from the plan.
+        for (GregTechMachines.Machine machine : machines)
+            if (!inScanArea(machine.x, machine.z, playerChunkX, playerChunkZ)) found.add(machine);
+        for (FluidSource source : fluidSources)
+            if (!inScanArea(source.at.x, source.at.z, playerChunkX, playerChunkZ)) sources.add(source);
+        for (BlockPos tank : storageTanks) if (!inScanArea(tank.x, tank.z, playerChunkX, playerChunkZ)) tanks.add(tank);
+        List loaded = mc.theWorld.loadedTileEntityList;
+        for (int i = 0; i < loaded.size(); i++) {
+            Object o = loaded.get(i);
+            if (!(o instanceof TileEntity)) continue;
+            TileEntity tile = (TileEntity) o;
+            if (!inScanArea(tile.xCoord, tile.zCoord, playerChunkX, playerChunkZ)) continue;
+            GregTechMachines.Machine machine = GregTechMachines.read(tile);
+            if (machine != null) found.add(machine);
+            else if (GregTechMachines.isStorageTank(tile))
+                tanks.add(new BlockPos(tile.xCoord, tile.yCoord, tile.zCoord));
+            else {
+                FluidSource source = readFluidSource(tile);
+                if (source != null) sources.add(source);
+            }
+        }
+        machines = Collections.unmodifiableList(found);
+        fluidSources = sources;
+        storageTanks = tanks;
+    }
+
+    private static boolean inScanArea(int x, int z, int playerChunkX, int playerChunkZ) {
+        return Math.abs((x >> 4) - playerChunkX) <= CHEST_SCAN_RADIUS_CHUNKS
+            && Math.abs((z >> 4) - playerChunkZ) <= CHEST_SCAN_RADIUS_CHUNKS;
+    }
+
+    /** Drops what is known of machines, tanks, and fluid sources, which belong to one world. */
+    private void forgetMachines() {
+        machines = Collections.emptyList();
+        fluidSources = Collections.emptyList();
+        storageTanks = Collections.emptyList();
+        machineTanks.clear();
+    }
+
+    /**
+     * A tank or sink the bot can fill containers from by right-clicking it, with what it holds as the client sees it.
+     * Only known blocks count: right-clicking an arbitrary fluid handler may do something else entirely.
+     */
+    private FluidSource readFluidSource(TileEntity tile) {
+        if (!(tile instanceof IFluidHandler)) return null;
+        Boolean known = fluidSourceClasses.get(tile.getClass());
+        if (known == null) {
+            known = Boolean.FALSE;
+            for (Class<?> type = tile.getClass(); type != null && !known.booleanValue(); type = type.getSuperclass())
+                for (String name : FLUID_SOURCE_CLASSES) if (name.equals(type.getName())) known = Boolean.TRUE;
+            fluidSourceClasses.put(tile.getClass(), known);
+        }
+        if (!known.booleanValue()) return null;
+        BlockPos at = new BlockPos(tile.xCoord, tile.yCoord, tile.zCoord);
+        if (SINK_CLASS.equals(
+            tile.getClass()
+                .getName())
+            && !sinkRequiresWater()) return new FluidSource(at, "water");
+        FluidTankInfo[] tanks;
+        try {
+            tanks = ((IFluidHandler) tile).getTankInfo(ForgeDirection.UNKNOWN);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+        FluidStack most = null;
+        if (tanks != null) for (FluidTankInfo tank : tanks) {
+            FluidStack fluid = tank == null ? null : tank.fluid;
+            if (fluid != null && fluid.getFluid() != null
+                && fluid.amount > 0
+                && (most == null || fluid.amount > most.amount)) most = fluid;
+        }
+        return most == null ? null
+            : new FluidSource(
+                at,
+                most.getFluid()
+                    .getName());
+    }
+
+    /** Cooking for Blockheads' setting: when off, a sink gives endless water. */
+    private static boolean sinkRequiresWater() {
+        try {
+            if (sinkRequiresWater == null)
+                sinkRequiresWater = Class.forName("net.blay09.mods.cookingforblockheads.CookingConfig")
+                    .getField("sinkRequiresWater");
+            return sinkRequiresWater.getBoolean(null);
+        } catch (Exception ex) {
+            return true;
+        }
+    }
+
+    private static java.lang.reflect.Field sinkRequiresWater;
+
+    /** World tanks and sinks, and the GregTech storage tanks last seen holding fluid. */
+    private List<FluidSource> allFluidSources() {
+        List<FluidSource> all = new ArrayList<FluidSource>(fluidSources);
+        for (BlockPos at : storageTanks) {
+            TankReading tank = machineTanks.get(at);
+            if (tank != null && tank.fluid != null && tank.amount > 0) all.add(new FluidSource(at, tank.fluid));
+        }
+        return all;
+    }
+
+    /** Fluids some reachable tank or sink fills containers with. */
+    private Set<String> fluidSourceFluids() {
+        Set<String> fluids = new HashSet<String>();
+        for (FluidSource source : allFluidSources()) fluids.add(source.fluid);
+        return fluids;
+    }
+
+    /** The nearest tank or sink holding the fluid, not excluded, or null. */
+    private BlockPos nearestFluidSource(EntityClientPlayerMP player, String fluid, Set<BlockPos> excluded) {
+        BlockPos best = null;
+        for (FluidSource source : allFluidSources()) {
+            if (!source.fluid.equals(fluid) || excluded.contains(source.at)) continue;
+            if (best == null || distSq(player, source.at) < distSq(player, best)) best = source.at;
+        }
+        return best;
+    }
+
+    /**
+     * The nearest remembered chests in this dimension. Contents are known for chests the bot has opened ("scanned"):
+     * verified this session, or believed from an earlier one; crafting opens the others when it needs ingredients.
+     */
+    private JsonArray storageJson(final EntityClientPlayerMP player) {
+        List<StorageMemory.Chest> chests = chestsInDimension(player.worldObj.provider.dimensionId);
+        sortByTravel(player, chests);
+        long now = System.currentTimeMillis();
+        JsonArray out = new JsonArray();
+        for (int i = 0; i < Math.min(MAX_SNAPSHOT_CHESTS, chests.size()); i++) {
+            StorageMemory.Chest chest = chests.get(i);
+            JsonObject json = new JsonObject();
+            json.addProperty("x", chest.key.x);
+            json.addProperty("y", chest.key.y);
+            json.addProperty("z", chest.key.z);
+            json.addProperty("scanned", chest.knowsContents());
+            if (chest.knowsContents()) {
+                json.addProperty(
+                    "state",
+                    chest.state.name()
+                        .toLowerCase(Locale.ROOT));
+                json.addProperty("ageMin", Math.max(0L, now - chest.observedAt) / 60000L);
+                JsonObject items = new JsonObject();
+                for (Map.Entry<StackKey, Integer> item : chest.items.entrySet()) items.addProperty(
+                    item.getKey()
+                        .canonical(),
+                    item.getValue());
+                json.add("items", items);
+            }
+            if (chest.isUnreachable(now)) json.addProperty("unreachable", true);
+            out.add(json);
+        }
+        return out;
+    }
+
+    private List<StorageMemory.Chest> chestsInDimension(int dim) {
+        List<StorageMemory.Chest> out = new ArrayList<StorageMemory.Chest>();
+        for (StorageMemory.Chest chest : storage.all()) if (chest.key.dim == dim) out.add(chest);
+        return out;
+    }
+
+    /** Nearest first, where climbing or descending counts double, as it usually means stairs or detours. */
+    private static void sortByTravel(final EntityClientPlayerMP player, List<StorageMemory.Chest> chests) {
+        Collections.sort(chests, new Comparator<StorageMemory.Chest>() {
+
+            @Override
+            public int compare(StorageMemory.Chest left, StorageMemory.Chest right) {
+                return Double.compare(travelCost(player, left.key), travelCost(player, right.key));
+            }
+        });
+    }
+
+    private static double travelCost(EntityClientPlayerMP player, ChestKey key) {
+        double dx = key.x + 0.5D - player.posX;
+        double dy = key.y - PlayerNavigator.feetY(player);
+        double dz = key.z + 0.5D - player.posZ;
+        return dx * dx + dz * dz + 4.0D * dy * dy;
+    }
+
+    /** The closest few positions of each tracked block type near the player (storage, stations, machines). */
+    private JsonArray nearbyBlocksJson(EntityClientPlayerMP player) {
+        final EntityClientPlayerMP p = player;
+        Comparator<BlockPos> byDistance = new Comparator<BlockPos>() {
+
+            @Override
+            public int compare(BlockPos a, BlockPos b) {
+                return Double.compare(distSq(p, a), distSq(p, b));
+            }
+        };
+        List<BlockPos> closest = new ArrayList<BlockPos>();
+        final Map<BlockPos, String> keys = new HashMap<BlockPos, String>();
+        for (Map.Entry<String, List<BlockPos>> entry : nearbyBlockIndex.entrySet()) {
+            List<BlockPos> positions = new ArrayList<BlockPos>(entry.getValue());
+            positions.sort(byDistance);
+            for (int i = 0; i < Math.min(3, positions.size()); i++) {
+                closest.add(positions.get(i));
+                keys.put(positions.get(i), entry.getKey());
+            }
+        }
+        closest.sort(byDistance);
+        JsonArray out = new JsonArray();
+        for (int i = 0; i < Math.min(MAX_SNAPSHOT_BLOCKS, closest.size()); i++) {
+            BlockPos pos = closest.get(i);
+            JsonObject json = blockJson(keys.get(pos), pos.x, pos.y, pos.z);
+            json.addProperty("distance", Math.round(Math.sqrt(distSq(player, pos)) * 10.0D) / 10.0D);
+            out.add(json);
+        }
+        return out;
+    }
+
+    private static JsonObject blockJson(String block, int x, int y, int z) {
+        JsonObject json = new JsonObject();
+        json.addProperty("block", block);
+        json.addProperty("x", x);
+        json.addProperty("y", y);
+        json.addProperty("z", z);
+        return json;
     }
 
     public synchronized String listTasks() {
@@ -291,25 +814,6 @@ public class ClientBotController {
             out.add(task.describe());
         }
         return out.toString();
-    }
-
-    public synchronized String cacheStatus(String query) {
-        loadChestCacheIfNeeded();
-        if (query == null || query.trim()
-            .length() == 0) {
-            return "CHESTS " + chestCache.size() + " ITEMS " + cachedItemTotals.size();
-        }
-        String q = norm(query);
-        List<String> hits = new ArrayList<String>();
-        for (Map.Entry<String, Integer> e : cachedItemTotals.entrySet()) {
-            if (norm(e.getKey()).contains(q)) {
-                hits.add(e.getKey() + "=" + e.getValue());
-            }
-        }
-        if (hits.isEmpty()) {
-            return "CACHE MISS";
-        }
-        return hits.toString();
     }
 
     public synchronized String blockStatus(Minecraft mc, String query) {
@@ -330,7 +834,7 @@ public class ClientBotController {
         if (mc != null && mc.thePlayer != null) {
             playerPos = new BlockPos(
                 MathHelper.floor_double(mc.thePlayer.posX),
-                MathHelper.floor_double(mc.thePlayer.posY),
+                MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D),
                 MathHelper.floor_double(mc.thePlayer.posZ));
         }
         Map<String, List<BlockPos>> merged = mergedBlockIndex();
@@ -402,7 +906,7 @@ public class ClientBotController {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null || mc.theWorld == null) return "NO_WORLD";
         int x = MathHelper.floor_double(mc.thePlayer.posX);
-        int y = MathHelper.floor_double(mc.thePlayer.posY);
+        int y = MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D);
         int z = MathHelper.floor_double(mc.thePlayer.posZ);
         return "POS " + x + " " + y + " " + z + " DIM " + mc.theWorld.provider.dimensionId;
     }
@@ -429,7 +933,7 @@ public class ClientBotController {
         }
         if (player.openContainer != player.inventoryContainer) player.closeScreen();
         int hotbarSlot = player.inventory.currentItem;
-        mc.playerController.windowClick(player.inventoryContainer.windowId, found, hotbarSlot, 2, player);
+        containerSync.click(mc, player.inventoryContainer.windowId, found, hotbarSlot, 2);
         ItemStack now = player.inventory.mainInventory[hotbarSlot];
         return now == null ? "HOLD FAIL " + trimmed : "HELD " + stackKey(now) + " slot=" + hotbarSlot;
     }
@@ -444,12 +948,59 @@ public class ClientBotController {
         return buildStatusForTarget(mc, target);
     }
 
+    /** Lists the open GUI's slots as the bot classifies them, to check how a machine GUI maps to its inventory. */
+    private String describeOpenContainer(EntityClientPlayerMP player) {
+        StringBuilder out = new StringBuilder("CONTAINER ").append(
+            player.openContainer.getClass()
+                .getName())
+            .append(" window=")
+            .append(player.openContainer.windowId);
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc.objectMouseOver != null && mc.objectMouseOver.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK) {
+            TileEntity looked = mc.theWorld
+                .getTileEntity(mc.objectMouseOver.blockX, mc.objectMouseOver.blockY, mc.objectMouseOver.blockZ);
+            GregTechMachines.Layout layout = GregTechMachines.layout(looked);
+            if (layout != null) out.append(" inputs=")
+                .append(layout.firstInput)
+                .append('+')
+                .append(layout.inputCount)
+                .append(" outputs=")
+                .append(layout.firstOutput)
+                .append('+')
+                .append(layout.outputCount)
+                .append(" circuit=")
+                .append(layout.circuitSlot)
+                .append(" autoOutput=")
+                .append(GregTechMachines.outputsAutomatically(looked));
+        }
+        for (Object object : player.openContainer.inventorySlots) {
+            Slot slot = (Slot) object;
+            ItemStack stack = slot.getStack();
+            boolean own = GregTechMachines.isPlayerSlot(slot, player.inventory);
+            if (own && stack == null) continue;
+            out.append(" | #")
+                .append(slot.slotNumber)
+                .append(own ? " player" : " machine=" + GregTechMachines.machineIndex(slot))
+                .append(" index=")
+                .append(slot.getSlotIndex());
+            if (stack != null) out.append(' ')
+                .append(stack.stackSize)
+                .append('x')
+                .append(craftingKey(stack).canonical());
+            if (out.length() > 3500) break;
+        }
+        return out.toString();
+    }
+
     public synchronized String diagnose(String targetArg) {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null || mc.theWorld == null) return "DIAG code=NO_WORLD";
         String diagnosticArg = targetArg == null ? "" : targetArg.trim();
         if (diagnosticArg.toLowerCase(Locale.ROOT)
-            .startsWith("recipe ")) return recipeIndex.describe(diagnosticArg.substring(7), 450);
+            .startsWith("recipe ")) return recipeIndex.describe(diagnosticArg.substring(7), 3500);
+        if (diagnosticArg.toLowerCase(Locale.ROOT)
+            .startsWith("item ")) return itemSearch.find(diagnosticArg.substring(5));
+        if (diagnosticArg.equalsIgnoreCase("container")) return describeOpenContainer(mc.thePlayer);
         DiagnosticTarget target = resolveDiagnosticTarget(mc, targetArg);
         if (target == null) {
             return "DIAG code=TARGET_MISS recommend=\"refresh nearby; blocks <machine>\"";
@@ -614,46 +1165,6 @@ public class ClientBotController {
             + "\"";
     }
 
-    public synchronized String haveStatus(String query, int neededCount) {
-        String trimmed = query == null ? "" : query.trim();
-        if (trimmed.length() == 0) return "Usage: have <item query> [count]";
-        int needed = Math.max(1, neededCount);
-        loadChestCacheIfNeeded();
-        int chest = 0;
-        String q = norm(trimmed);
-        for (Map.Entry<String, Integer> e : cachedItemTotals.entrySet()) {
-            if (norm(e.getKey()).contains(q)) {
-                chest += e.getValue();
-            }
-        }
-        Minecraft mc = Minecraft.getMinecraft();
-        int inv = 0;
-        if (mc != null && mc.thePlayer != null) {
-            inv = countByQuery(mc.thePlayer, trimmed);
-        }
-        int total = inv + chest;
-        if (total >= needed) {
-            return "HAVE query=\"" + trimmed
-                + "\" total="
-                + total
-                + " need="
-                + needed
-                + " inv="
-                + inv
-                + " chest="
-                + chest;
-        }
-        return "MISSING query=\"" + trimmed
-            + "\" total="
-            + total
-            + " need="
-            + needed
-            + " inv="
-            + inv
-            + " chest="
-            + chest;
-    }
-
     private DiagnosticTarget resolveDiagnosticTarget(Minecraft mc, String rawArg) {
         String arg = rawArg == null ? "" : rawArg.trim();
         if (arg.length() == 0) {
@@ -681,7 +1192,7 @@ public class ClientBotController {
         String query = norm(arg);
         BlockPos playerPos = new BlockPos(
             MathHelper.floor_double(mc.thePlayer.posX),
-            MathHelper.floor_double(mc.thePlayer.posY),
+            MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D),
             MathHelper.floor_double(mc.thePlayer.posZ));
         for (Map.Entry<String, List<BlockPos>> e : merged.entrySet()) {
             if (!norm(e.getKey()).contains(query)) continue;
@@ -866,20 +1377,45 @@ public class ClientBotController {
             return;
         }
         processApiCalls();
+        // Recipes are registered before any world loads, so indexing starts at the main menu.
+        recipeIndex.tick();
         Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.thePlayer == null || mc.theWorld == null) {
+        inWorld = mc != null && mc.thePlayer != null && mc.theWorld != null;
+        if (!inWorld) {
+            if (storageServer != null) {
+                // Rejoining reloads memory from disk, so everything seen before counts as believed again.
+                storage.saveIfDirty();
+                storageServer = null;
+            }
             synchronized (this) {
+                JsonObject interruption = lastInterruption;
+                String reason = interruption == null ? "Minecraft world disconnected"
+                    : "Disconnected for safety: " + interruption.get("reason")
+                        .getAsString();
                 for (ClientTask pending : tasks) {
                     TrackedAction action = trackedAction(pending);
-                    if (action != null) action.fail("Minecraft world disconnected");
+                    if (action != null) action.fail(reason);
                 }
                 stopAll();
             }
             return;
         }
+        if (--recipeIndexCheckCooldown <= 0) {
+            recipeIndexCheckCooldown = RECIPE_INDEX_CHECK_TICKS;
+            refreshStaleRecipeIndex();
+        }
         tickBlockCache(mc);
         tickChestCache(mc);
-        recipeIndex.tick();
+        pollHumanInput();
+        if (!mc.playerController.isInCreativeMode()
+            && unattended(companionInControl(), companionUsed, System.currentTimeMillis() - lastHumanInputMs)) {
+            String danger = Survival.danger(mc.thePlayer, mc.theWorld);
+            if (danger != null) {
+                disconnectForSafety(mc, danger);
+                return;
+            }
+            scheduleAutoEat(mc.thePlayer);
+        }
         ClientTask task;
         synchronized (this) {
             task = tasks.peek();
@@ -909,9 +1445,9 @@ public class ClientBotController {
             if (tracked != null && !tracked.isTerminal()) tracked.complete("Action completed in Minecraft");
             synchronized (this) {
                 tasks.poll();
-                currentPath.clear();
-                lastGoal = null;
-                pathRecalcCounter = 0;
+                // The bot stays wherever the companion's task left it, so safety keeps watching from here.
+                if (task.actionId != null) markCompanionAction();
+                navigator.reset();
                 if (tasks.isEmpty()) controlSource = "idle";
             }
             mc.thePlayer.addChatComponentMessage(new ChatComponentText("[GTNH AI Bot] Task finished."));
@@ -925,55 +1461,68 @@ public class ClientBotController {
 
     private boolean runTask(Minecraft mc, ClientTask task) {
         EntityClientPlayerMP player = mc.thePlayer;
+        if (!task.foodChecked) {
+            task.foodChecked = true;
+            if (needsFoodReserve(mc, player, task) && queueFoodFetch(player, task)) return true;
+        }
         if (task.kind == TaskKind.GOTO) {
-            BlockPos target = new BlockPos(task.x, task.y, task.z);
-            if (moveTo(mc, player, target, 0.9D)) {
-                if (interactionMovementTimedOut(task, player))
-                    return failTask(player, task, "Navigation timed out before reaching the requested position");
-                return true;
-            }
-            resetInteractionMovement(task);
-            return distSq(player, target) <= 0.9D ? false
-                : failTask(player, task, "No navigable path to the requested position");
+            Pos target = new Pos(task.x, task.y, task.z);
+            PlayerNavigator.Step step = navigator.tick(mc.theWorld, player, Goal.standAt(target), "goto " + target);
+            if (step == PlayerNavigator.Step.FAILED) return failTask(player, task, navigator.getFailure());
+            return step == PlayerNavigator.Step.MOVING;
         }
         if (task.kind == TaskKind.FOLLOW) {
             EntityPlayer target = findPlayer(mc, task.targetPlayer);
             if (target == null) return failTask(player, task, "The player to follow is not present");
-            BlockPos targetPosition = new BlockPos(
+            Pos targetPosition = new Pos(
                 MathHelper.floor_double(target.posX),
-                MathHelper.floor_double(target.posY),
+                MathHelper.floor_double(PlayerNavigator.feetY(target) + 0.01D),
                 MathHelper.floor_double(target.posZ));
-            if (moveTo(mc, player, targetPosition, 2.35D)) {
-                if (interactionMovementTimedOut(task, player))
-                    return failTask(player, task, "Navigation timed out while following the player");
-                return true;
-            }
-            resetInteractionMovement(task);
-            return distSq(player, targetPosition) <= 2.35D ? false
-                : failTask(player, task, "No navigable path to the player being followed");
+            // Replan whenever the followed player moves into a different 4x4x4 region.
+            String key = "follow " + task.targetPlayer
+                + " "
+                + (targetPosition.x >> 2)
+                + ","
+                + (targetPosition.y >> 2)
+                + ","
+                + (targetPosition.z >> 2);
+            PlayerNavigator.Step step = navigator.tick(mc.theWorld, player, Goal.near(targetPosition, 2), key);
+            if (step == PlayerNavigator.Step.FAILED) return failTask(player, task, navigator.getFailure());
+            return step == PlayerNavigator.Step.MOVING;
         }
         if (task.kind == TaskKind.BREAK) {
-            BlockPos target = new BlockPos(task.x, task.y, task.z);
-            if (moveToInteraction(mc, player, target, 1.35D)) {
-                if (interactionMovementTimedOut(task, player))
-                    return failTask(player, task, "Navigation timed out before reaching the block to break");
+            if (task.collectTicks >= 0) return collectDrops(mc, player, task);
+            Pos target = new Pos(task.x, task.y, task.z);
+            PlayerNavigator.Step step = navigator
+                .tick(mc.theWorld, player, Goal.interact(target, null), "break " + target);
+            if (step == PlayerNavigator.Step.FAILED) return failTask(player, task, navigator.getFailure());
+            if (step == PlayerNavigator.Step.MOVING) return true;
+            if (mc.theWorld.getBlock(task.x, task.y, task.z)
+                .getBlockHardness(mc.theWorld, task.x, task.y, task.z) < 0F)
+                return failTask(player, task, "The block is unbreakable");
+            if (digBlock(mc, player, task)) {
+                if (mc.playerController.isInCreativeMode()) return false;
+                task.collectTicks = 0;
                 return true;
             }
-            resetInteractionMovement(task);
-            if (!isAtInteractionPosition(mc.theWorld, player, target, 1.35D))
-                return failTask(player, task, "No navigable path to the block to break");
-            return !breakBlock(mc, task.x, task.y, task.z);
+            if (++task.phaseWaitTicks > MAX_BREAK_TICKS)
+                return failTask(player, task, "The block did not break within 30 seconds");
+            return true;
         }
         if (task.kind == TaskKind.USE || task.kind == TaskKind.PLACE) {
-            BlockPos target = new BlockPos(task.x, task.y, task.z);
-            if (moveToInteraction(mc, player, target, 1.6D)) {
-                if (interactionMovementTimedOut(task, player))
-                    return failTask(player, task, "Navigation timed out before reaching the target block");
-                return true;
+            Pos target = new Pos(task.x, task.y, task.z);
+            Pos forbidden = null;
+            if (task.kind == TaskKind.PLACE) {
+                BlockPos placed = offsetBySide(task.x, task.y, task.z, clampSide(task.side));
+                forbidden = new Pos(placed.x, placed.y, placed.z);
             }
-            resetInteractionMovement(task);
-            if (!isAtInteractionPosition(mc.theWorld, player, target, 1.6D))
-                return failTask(player, task, "No navigable path to the target block");
+            PlayerNavigator.Step step = navigator.tick(
+                mc.theWorld,
+                player,
+                Goal.interact(target, forbidden),
+                task.kind.name() + " " + target + " " + task.side);
+            if (step == PlayerNavigator.Step.FAILED) return failTask(player, task, navigator.getFailure());
+            if (step == PlayerNavigator.Step.MOVING) return true;
             if (!useOrPlace(mc, player, task.x, task.y, task.z, task.side))
                 return failTask(player, task, "Minecraft rejected the block interaction");
             TrackedAction action = trackedAction(task);
@@ -983,6 +1532,21 @@ public class ClientBotController {
         if (task.kind == TaskKind.CRAFT) {
             return runCraft(mc, player, task);
         }
+        if (task.kind == TaskKind.EAT) return runEat(mc, player, task);
+        if (task.kind == TaskKind.COMMAND) {
+            if (task.chatMark < 0) {
+                task.chatMark = chatLog.mark();
+                player.sendChatMessage(task.itemQuery);
+                return true;
+            }
+            if (++task.phaseWaitTicks < COMMAND_REPLY_TICKS) return true;
+            String reply = chatLog.since(task.chatMark);
+            TrackedAction tracked = trackedAction(task);
+            if (tracked != null) tracked.complete(
+                reply.isEmpty() ? "Command sent; the server did not reply"
+                    : "Server replied: " + (reply.length() > 400 ? reply.substring(0, 400) : reply));
+            return false;
+        }
         return false;
     }
 
@@ -990,9 +1554,10 @@ public class ClientBotController {
         if (countByQuery(player, task.itemQuery) >= task.targetCount) {
             return false;
         }
+        if (task.craftPhase == CraftPhase.NEW) refreshStaleRecipeIndex();
         if (recipeIndex.getState() == LiveRecipeIndex.State.FAILED)
             return failCraft(player, task, "Recipe indexing failed: " + recipeIndex.getError());
-        if (!recipeIndex.isReadyForCrafting()) {
+        if (!recipeIndex.isReady()) {
             updateAction(task, "indexing_recipes", "Indexing loaded recipes: " + recipeIndex.size() + " found so far");
             return true;
         }
@@ -1000,9 +1565,58 @@ public class ClientBotController {
             return planCraft(player, task);
         }
         if (task.craftPhase == CraftPhase.SCANNING_STORAGE) return scanStorageForCraft(mc, player, task);
+        if (task.craftPhase == CraftPhase.STASHING) return stashUnusedItems(mc, player, task);
+        if (task.craftPhase == CraftPhase.SURVEYING_TANKS) return surveyTanks(mc, player, task);
         if (task.craftPhase == CraftPhase.RETRIEVING) return retrieveCraftResources(mc, player, task);
         if (task.craftPhase == CraftPhase.EXECUTING) return executeCraftPlan(mc, player, task);
         return failCraft(player, task, "Unknown crafting state");
+    }
+
+    private void refreshStaleRecipeIndex() {
+        String changed = recipeIndex.changedRegistry();
+        if (changed == null) return;
+        System.out.println("[GTNH AI Bot] Recipes changed in " + changed + "; rebuilding the recipe index");
+        recipeIndex = new LiveRecipeIndex();
+    }
+
+    private CraftPlanner craftPlanner() {
+        return new CraftPlanner(
+            recipeIndex.getCatalog(),
+            PLAN_MAX_NODES,
+            PLAN_MAX_DEPTH,
+            TimeUnit.MILLISECONDS.toNanos(PLAN_MAX_MILLIS));
+    }
+
+    /**
+     * Plans on the planning thread from a copy of the stock, fuels, and machines taken now. Returns null until the plan
+     * is ready; the caller keeps ticking meanwhile.
+     */
+    private CraftPlan awaitPlan(EntityClientPlayerMP player, ClientTask task) throws Exception {
+        if (task.pendingPlan == null) {
+            final StackKey target = StackKey.parse(task.itemQuery);
+            final int count = task.targetCount;
+            final ResourceLedger resources = resourceLedger(player, task.unusableMachines);
+            final CraftPlanner.Context context = new CraftPlanner.Context(
+                furnaceFuels(player),
+                machineVoltage(task.unusableMachines),
+                fluidSourceFluids(),
+                Hazards.protectedFromCarrying(player));
+            final CraftPlanner planner = craftPlanner();
+            task.pendingPlan = planningThread.submit(new Callable<CraftPlan>() {
+
+                @Override
+                public CraftPlan call() {
+                    return planner.plan(target, count, resources, context);
+                }
+            });
+            return null;
+        }
+        if (!task.pendingPlan.isDone()) return null;
+        try {
+            return task.pendingPlan.get();
+        } finally {
+            task.pendingPlan = null;
+        }
     }
 
     private boolean planCraft(EntityClientPlayerMP player, ClientTask task) {
@@ -1012,16 +1626,40 @@ public class ClientBotController {
         }
         if (task.itemQuery == null || task.itemQuery.indexOf(':') < 1)
             return failCraft(player, task, "Crafting requires an exact registry item ID");
-        updateAction(task, "planning", "Resolving inventory, storage, and loaded recipe dependencies");
-        StackKey target = new StackKey(task.itemQuery, StackKey.WILDCARD_DAMAGE, "");
-        ResourceLedger resources = resourceLedger(player);
-        CraftPlanner planner = new CraftPlanner(recipeIndex.getCatalog(), 2000, 16, TimeUnit.MILLISECONDS.toNanos(20L));
-        CraftPlan plan = planner.plan(target, task.targetCount, resources);
+        if (task.pendingPlan == null)
+            updateAction(task, "planning", "Resolving inventory, storage, machines, and loaded recipe dependencies");
+        CraftPlan plan;
+        try {
+            plan = awaitPlan(player, task);
+        } catch (Exception ex) {
+            Throwable cause = ex instanceof ExecutionException && ex.getCause() != null ? ex.getCause() : ex;
+            return failCraft(player, task, "Planning crashed: " + cause);
+        }
+        if (plan == null) return true;
+        // A food fetch only takes food from storage; it never cooks or scans for it.
+        if (task.foodFetch && (!plan.isFeasible() || !plan.getSteps()
+            .isEmpty())) return failTask(player, task, "Could not fetch food from storage");
         if (!plan.isFeasible()) {
+            String missingFluid = missingFluid(plan.getMissing());
+            if (missingFluid != null && !task.tanksSurveyed) {
+                // Machines keep fluid in their tanks, which the bot only sees with their GUI open.
+                task.tanksSurveyed = true;
+                List<BlockPos> unread = unreadTanks(player, missingFluid);
+                if (!unread.isEmpty())
+                    return startTankSurvey(task, unread, "machine and storage tanks for " + missingFluid);
+            }
             List<ChestKey> unknown = unknownNearbyChests(player);
-            if (!unknown.isEmpty() && !task.storageScanCompleted) {
-                task.storageScanQueue = new ArrayDeque<ChestKey>(unknown);
+            boolean roundOver = task.scanStartedMs == 0L || task.chestsScanned >= MAX_SCAN_CHESTS;
+            if (!unknown.isEmpty() && (!roundOver || task.scanRounds < MAX_SCAN_ROUNDS)) {
+                if (roundOver) {
+                    task.scanRounds++;
+                    task.chestsScanned = 0;
+                    task.scanStartedMs = System.currentTimeMillis();
+                }
+                task.storageScanQueue = new ArrayDeque<ChestKey>(
+                    unknown.subList(0, Math.min(MAX_SCAN_CHESTS - task.chestsScanned, unknown.size())));
                 task.craftPhase = CraftPhase.SCANNING_STORAGE;
+                task.craftMissingKey = plan.getMissing();
                 task.craftMissing = plan.getMissing() == null ? "unknown"
                     : plan.getMissing()
                         .canonical();
@@ -1036,15 +1674,59 @@ public class ClientBotController {
                 task,
                 plan.getFailure() + (plan.getMissing() == null ? ""
                     : ": " + plan.getMissing()
-                        .canonical()));
+                        .canonical())
+                    + (unknown.isEmpty() ? ""
+                        : "; " + unknown.size() + " nearby chests are still unscanned, craft again to search them")
+                    + (task.unusableMachines.isEmpty() ? ""
+                        : "; " + task.unusableMachines.size()
+                            + " machines were left out because they output items automatically, were busy, or did not"
+                            + " run"));
         }
-        acceptCraftPlan(task, plan);
+        if (!task.storageTanksSurveyed && usesFluid(plan)) {
+            // A storage tank's fluid may make a cheaper plan, but the bot only reads a tank with its GUI open.
+            task.storageTanksSurveyed = true;
+            List<BlockPos> unread = unreadTanks(player, null);
+            if (!unread.isEmpty()) return startTankSurvey(task, unread, "storage tanks for fluids");
+        }
+        acceptCraftPlan(player, task, plan);
         return true;
     }
 
-    private void acceptCraftPlan(ClientTask task, CraftPlan plan) {
+    private boolean startTankSurvey(ClientTask task, List<BlockPos> unread, String what) {
+        task.tankSurveyQueue = new ArrayDeque<BlockPos>(unread);
+        task.craftPhase = CraftPhase.SURVEYING_TANKS;
+        updateAction(task, "surveying_tanks", "Checking " + unread.size() + " " + what);
+        return true;
+    }
+
+    private static boolean usesFluid(CraftPlan plan) {
+        for (CraftPlan.Step step : plan.getSteps()) {
+            RecipeDefinition recipe = step.getRecipe();
+            if (recipe.getStation() == RecipeStation.FLUID_SOURCE
+                || recipe.getStation() == RecipeStation.FLUID_CONTAINER) return true;
+            MachineRecipe machine = recipe.getMachine();
+            if (machine != null && machine.getFluidInput() != null) return true;
+        }
+        return false;
+    }
+
+    private void acceptCraftPlan(EntityClientPlayerMP player, ClientTask task, CraftPlan plan) {
         task.craftPlan = plan;
         task.requiredChestItems = requiredChestItems(plan);
+        task.keptItems = planItems(task, plan);
+        task.slotsNeeded = slotsNeeded(player, plan);
+        if (freeSlots(player) < task.slotsNeeded && stashableSlot(player, player.inventoryContainer, task) != null) {
+            task.stashTried.clear();
+            task.activeChest = null;
+            task.craftPhase = CraftPhase.STASHING;
+            updateAction(task, "stashing", "Storing items this craft does not use to make room in the inventory");
+            return;
+        }
+        startCraftPlan(task);
+    }
+
+    private void startCraftPlan(ClientTask task) {
+        CraftPlan plan = task.craftPlan;
         if (!task.requiredChestItems.isEmpty()) {
             task.craftPhase = CraftPhase.RETRIEVING;
             updateAction(task, "retrieving", "Retrieving planned ingredients from nearby storage");
@@ -1058,16 +1740,40 @@ public class ClientBotController {
         }
     }
 
-    private ResourceLedger resourceLedger(EntityClientPlayerMP player) {
+    private ResourceLedger resourceLedger(EntityClientPlayerMP player, Set<BlockPos> unusable) {
         Map<StackKey, Integer> inventory = new HashMap<StackKey, Integer>();
         for (int i = 0; i < player.inventory.mainInventory.length; i++) {
             ItemStack stack = player.inventory.mainInventory[i];
-            if (stack != null && stack.stackSize > 0) addStock(inventory, craftingKey(stack), stack.stackSize);
+            if (stack == null || stack.stackSize <= 0) continue;
+            addStock(inventory, craftingKey(stack), stack.stackSize);
+            // A registered container is poured by its recipe; any other (universal cells) holds an amount of fluid.
+            if (FluidContainerRegistry.getFluidForFilledItem(stack) != null) continue;
+            FluidStack inside = containedFluid(stack);
+            if (inside != null) addStock(
+                inventory,
+                Fluids.bulk(
+                    inside.getFluid()
+                        .getName()),
+                inside.amount * stack.stackSize);
+        }
+        // A step runs in one machine, so each recipe map counts the most any one of its machines holds.
+        for (GregTechMachines.Machine machine : machines) {
+            BlockPos at = new BlockPos(machine.x, machine.y, machine.z);
+            TankReading tank = machineTanks.get(at);
+            if (!machine.operable || !machine.electric || tank == null || tank.fluid == null || unusable.contains(at))
+                continue;
+            for (String map : machine.recipeMaps) {
+                StackKey key = Fluids.inTank(map, tank.fluid);
+                Integer held = inventory.get(key);
+                if (held == null || held.intValue() < tank.amount) inventory.put(key, Integer.valueOf(tank.amount));
+            }
         }
         Map<StackKey, Integer> chests = new HashMap<StackKey, Integer>();
-        for (ChestSnapshot snapshot : chestCache.values()) {
-            if (!snapshot.trusted) continue;
-            for (Map.Entry<StackKey, Integer> entry : snapshot.exactItems.entrySet()) {
+        // Taking a hot or radioactive item out of storage would burn or irradiate the bot.
+        boolean hazardProof = Hazards.protectedFromCarrying(player);
+        for (StorageMemory.Chest chest : usableChests(player)) {
+            for (Map.Entry<StackKey, Integer> entry : chest.items.entrySet()) {
+                if (!hazardProof && Hazards.harmsCarrier(entry.getKey())) continue;
                 addStock(
                     chests,
                     entry.getKey(),
@@ -1083,26 +1789,82 @@ public class ClientBotController {
         stock.put(key, Integer.valueOf((current == null ? 0 : current.intValue()) + count));
     }
 
+    /**
+     * Chests in this dimension whose contents are known (verified or believed) and that are not backed off as
+     * unreachable. Believed contents are confirmed when the bot opens the chest to retrieve from it.
+     */
+    private List<StorageMemory.Chest> usableChests(EntityClientPlayerMP player) {
+        long now = System.currentTimeMillis();
+        List<StorageMemory.Chest> out = new ArrayList<StorageMemory.Chest>();
+        for (StorageMemory.Chest chest : chestsInDimension(player.worldObj.provider.dimensionId))
+            if (chest.knowsContents() && !chest.isUnreachable(now)) out.add(chest);
+        return out;
+    }
+
+    /** The fuels in the inventory and known storage, in {@link #FURNACE_FUELS} order. */
+    private List<CraftPlanner.Fuel> furnaceFuels(EntityClientPlayerMP player) {
+        Set<StackKey> stock = new HashSet<StackKey>();
+        for (ItemStack stack : player.inventory.mainInventory) if (stack != null) stock.add(craftingKey(stack));
+        for (StorageMemory.Chest chest : usableChests(player)) stock.addAll(chest.items.keySet());
+        final Map<CraftPlanner.Fuel, Integer> rank = new HashMap<CraftPlanner.Fuel, Integer>();
+        for (StackKey key : stock) {
+            Object item = Item.itemRegistry.getObject(key.getItemId());
+            if (!(item instanceof Item) || key.getNbt()
+                .length() > 0) continue;
+            ItemStack stack = new ItemStack((Item) item, 1, key.getDamage());
+            int preference = fuelPreference(stack);
+            int burnTicks = TileEntityFurnace.getItemBurnTime(stack);
+            // A lava bucket leaves its bucket in the fuel slot, which would block the next fuel.
+            if (preference < 0 || burnTicks <= 0 || ((Item) item).hasContainerItem(stack)) continue;
+            rank.put(new CraftPlanner.Fuel(key, burnTicks), Integer.valueOf(preference));
+        }
+        List<CraftPlanner.Fuel> fuels = new ArrayList<CraftPlanner.Fuel>(rank.keySet());
+        Collections.sort(fuels, new Comparator<CraftPlanner.Fuel>() {
+
+            @Override
+            public int compare(CraftPlanner.Fuel left, CraftPlanner.Fuel right) {
+                int byRank = rank.get(left)
+                    .compareTo(rank.get(right));
+                return byRank != 0 ? byRank
+                    : left.getKey()
+                        .canonical()
+                        .compareTo(
+                            right.getKey()
+                                .canonical());
+            }
+        });
+        return fuels;
+    }
+
+    private int fuelPreference(ItemStack stack) {
+        String id = stackKey(stack);
+        int[] ores = OreDictionary.getOreIDs(stack);
+        for (int i = 0; i < FURNACE_FUELS.length; i++) {
+            if (FURNACE_FUELS[i].equals(id)) return i;
+            for (int ore : ores) if (FURNACE_FUELS[i].equals(OreDictionary.getOreName(ore))) return i;
+        }
+        return -1;
+    }
+
     private StackKey craftingKey(ItemStack stack) {
         String nbt = stack.hasTagCompound() ? stack.getTagCompound()
             .toString() : "";
         return new StackKey(stackKey(stack), stack.getItemDamage(), nbt);
     }
 
-    private List<ChestKey> unknownNearbyChests(final EntityClientPlayerMP player) {
-        List<ChestKey> unknown = new ArrayList<ChestKey>();
-        for (Map.Entry<ChestKey, ChestSnapshot> entry : chestCache.entrySet()) {
-            if (!entry.getValue().trusted) unknown.add(entry.getKey());
+    /** Unopened, reachable chests within {@link #STORAGE_SCAN_RANGE}, cheapest to walk to first. */
+    private List<ChestKey> unknownNearbyChests(EntityClientPlayerMP player) {
+        long now = System.currentTimeMillis();
+        List<StorageMemory.Chest> candidates = new ArrayList<StorageMemory.Chest>();
+        for (StorageMemory.Chest chest : chestsInDimension(player.worldObj.provider.dimensionId)) {
+            double dx = chest.key.x + 0.5D - player.posX;
+            double dz = chest.key.z + 0.5D - player.posZ;
+            if (!chest.knowsContents() && !chest.isUnreachable(now)
+                && dx * dx + dz * dz <= STORAGE_SCAN_RANGE * STORAGE_SCAN_RANGE) candidates.add(chest);
         }
-        unknown.sort(new Comparator<ChestKey>() {
-
-            @Override
-            public int compare(ChestKey left, ChestKey right) {
-                return Double.compare(
-                    distSq(player, new BlockPos(left.x, left.y, left.z)),
-                    distSq(player, new BlockPos(right.x, right.y, right.z)));
-            }
-        });
+        sortByTravel(player, candidates);
+        List<ChestKey> unknown = new ArrayList<ChestKey>();
+        for (StorageMemory.Chest chest : candidates) unknown.add(chest.key);
         return unknown;
     }
 
@@ -1116,17 +1878,19 @@ public class ClientBotController {
     }
 
     private boolean scanStorageForCraft(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
-        if (task.activeChest == null) {
+        boolean outOfTime = System.currentTimeMillis() - task.scanStartedMs > MAX_SCAN_MILLIS;
+        if (task.activeChest == null || outOfTime) {
             if (player.openContainer != player.inventoryContainer) player.closeScreen();
-            task.activeChest = task.storageScanQueue.poll();
+            task.activeChest = outOfTime || task.chestsScanned >= MAX_SCAN_CHESTS ? null : task.storageScanQueue.poll();
             task.phaseWaitTicks = 0;
-            resetInteractionMovement(task);
             if (task.activeChest == null) {
-                task.storageScanCompleted = true;
+                // The round is over; planning goes on with what is known now and may start another round.
+                task.scanStartedMs = 0L;
                 task.craftPhase = CraftPhase.PLANNING;
-                updateAction(task, "planning", "Storage scan completed; rebuilding the dependency plan");
+                updateAction(task, "planning", "Storage scan round finished; rebuilding the dependency plan");
                 return true;
             }
+            task.chestsScanned++;
         }
         ChestKey chest = task.activeChest;
         updateAction(
@@ -1140,52 +1904,173 @@ public class ClientBotController {
                 + chest.y
                 + ","
                 + chest.z);
-        if (moveToInteraction(mc, player, new BlockPos(chest.x, chest.y, chest.z), 2.5D)) {
-            if (interactionMovementTimedOut(task, player)) {
-                updateAction(
-                    task,
-                    "scanning_storage",
-                    "Skipping chest after navigation timed out at " + chest.x + "," + chest.y + "," + chest.z);
-                task.activeChest = null;
-                resetInteractionMovement(task);
-                currentPath.clear();
-            }
-            return true;
-        }
-        resetInteractionMovement(task);
-        if (!isAtInteractionPosition(mc.theWorld, player, new BlockPos(chest.x, chest.y, chest.z), 2.5D)) {
+        PlayerNavigator.Step approach = approachBlock(mc, player, chest.x, chest.y, chest.z);
+        if (approach == PlayerNavigator.Step.MOVING) return true;
+        if (approach == PlayerNavigator.Step.FAILED) {
             updateAction(
                 task,
                 "scanning_storage",
-                "Skipping unreachable chest at " + chest.x + "," + chest.y + "," + chest.z);
+                "Skipping chest at " + chest.x + "," + chest.y + "," + chest.z + ": " + navigator.getFailure());
+            storage.markUnreachable(chest, System.currentTimeMillis());
             task.activeChest = null;
             return true;
         }
         IInventory inventory = chestInventory(mc, chest);
         if (inventory == null) {
+            storage.forget(chest);
             task.activeChest = null;
             return true;
         }
         if (!hasOpenStorageContainer(player)) {
-            if (task.phaseWaitTicks % 20 == 0) useOrPlace(mc, player, chest.x, chest.y, chest.z, 1);
+            if (task.phaseWaitTicks % 40 == 0) useOrPlace(mc, player, chest.x, chest.y, chest.z, 1);
             task.phaseWaitTicks++;
-            if (task.phaseWaitTicks > 80) task.activeChest = null;
+            if (task.phaseWaitTicks > MAX_OPEN_WAIT_TICKS) {
+                storage.markUnreachable(chest, System.currentTimeMillis());
+                task.activeChest = null;
+            }
             return true;
         }
-        captureOpenStorage(mc, player, chest);
+        captureOpenStorage(mc, player, chest, true);
         player.closeScreen();
         task.activeChest = null;
         task.phaseWaitTicks = 0;
-        StackKey target = new StackKey(task.itemQuery, StackKey.WILDCARD_DAMAGE, "");
-        CraftPlan updated = new CraftPlanner(recipeIndex.getCatalog(), 2000, 16, TimeUnit.MILLISECONDS.toNanos(20L))
-            .plan(target, task.targetCount, resourceLedger(player));
-        if (updated.isFeasible()) acceptCraftPlan(task, updated);
+        // Plan again once a chest held what the last plan lacked; the new plan names the next gap, if any.
+        StorageMemory.Chest scanned = storage.get(chest);
+        if (scanned != null && task.craftMissingKey != null) {
+            for (StackKey held : scanned.items.keySet()) {
+                if (!task.craftMissingKey.matches(held)) continue;
+                task.craftPhase = CraftPhase.PLANNING;
+                break;
+            }
+        }
         return true;
+    }
+
+    /** What the plan takes, makes, or burns, and the requested item: none of it is stored away. */
+    private List<StackKey> planItems(ClientTask task, CraftPlan plan) {
+        List<StackKey> kept = new ArrayList<StackKey>();
+        kept.add(StackKey.parse(task.itemQuery));
+        for (ResourceLedger.Withdrawal withdrawal : plan.getWithdrawals()) kept.add(withdrawal.getKey());
+        for (CraftPlan.Step step : plan.getSteps()) {
+            RecipeDefinition recipe = step.getRecipe();
+            kept.add(recipe.getOutput());
+            for (IngredientRequirement ingredient : recipe.getRequirements()) kept.addAll(ingredient.getAlternatives());
+            kept.addAll(
+                step.getFuel()
+                    .keySet());
+        }
+        return kept;
+    }
+
+    /** One slot for each kind of item the plan brings in or makes that the inventory does not hold yet, plus one. */
+    private int slotsNeeded(EntityClientPlayerMP player, CraftPlan plan) {
+        Set<String> kinds = new HashSet<String>();
+        for (ResourceLedger.Withdrawal withdrawal : plan.getWithdrawals())
+            if (withdrawal.getSource() == ResourceLedger.Source.CHEST
+                && countCraftingKey(player, withdrawal.getKey()) == 0)
+                kinds.add(
+                    withdrawal.getKey()
+                        .canonical());
+        for (CraftPlan.Step step : plan.getSteps()) {
+            StackKey output = step.getRecipe()
+                .getOutput();
+            if (!Fluids.isFluid(output) && countCraftingKey(player, output) == 0) kinds.add(output.canonical());
+        }
+        return kinds.size() + 1;
+    }
+
+    private static int freeSlots(EntityClientPlayerMP player) {
+        int free = 0;
+        for (ItemStack stack : player.inventory.mainInventory) if (stack == null) free++;
+        return free;
+    }
+
+    /** A player slot in the container holding something the plan does not use; tools and food stay with the bot. */
+    private Slot stashableSlot(EntityClientPlayerMP player, Container container, ClientTask task) {
+        for (Object object : container.inventorySlots) {
+            if (!(object instanceof Slot)) continue;
+            Slot slot = (Slot) object;
+            ItemStack stack = slot.getStack();
+            if (slot.inventory != player.inventory || slot.getSlotIndex() >= player.inventory.mainInventory.length
+                || stack == null
+                || !stack.isStackable()
+                || Survival.isSafeFood(stack)
+                || matchesAny(task.keptItems, craftingKey(stack))) continue;
+            return slot;
+        }
+        return null;
+    }
+
+    /**
+     * Shift-clicks unused items into the nearest remembered chests until the plan has room; a chest that takes nothing
+     * more is full. Gives up quietly after a few chests: the craft then fails only if it really runs out of room.
+     */
+    private boolean stashUnusedItems(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        if (task.pendingStash != null) {
+            if (!containerSync.isSettled()) return awaitServer(player, task);
+            ItemStack left = task.pendingStash.getStack();
+            boolean moved = left == null || left.stackSize < task.pendingStashCount;
+            task.pendingStash = null;
+            captureOpenStorage(mc, player, task.activeChest, false);
+            if (!moved) {
+                // Full: try the next chest.
+                player.closeScreen();
+                task.activeChest = null;
+            }
+            return true;
+        }
+        Slot unused = stashableSlot(player, player.openContainer, task);
+        if (freeSlots(player) >= task.slotsNeeded || unused == null) {
+            if (player.openContainer != player.inventoryContainer) player.closeScreen();
+            task.activeChest = null;
+            startCraftPlan(task);
+            return true;
+        }
+        if (task.activeChest == null) {
+            if (player.openContainer != player.inventoryContainer) player.closeScreen();
+            task.activeChest = nextStashChest(player, task);
+            task.phaseWaitTicks = 0;
+            if (task.activeChest == null) {
+                startCraftPlan(task);
+                return true;
+            }
+            task.stashTried.add(task.activeChest);
+        }
+        ChestKey chest = task.activeChest;
+        PlayerNavigator.Step approach = approachBlock(mc, player, chest.x, chest.y, chest.z);
+        if (approach == PlayerNavigator.Step.MOVING) return true;
+        if (approach == PlayerNavigator.Step.FAILED || chestInventory(mc, chest) == null) {
+            if (approach == PlayerNavigator.Step.FAILED) storage.markUnreachable(chest, System.currentTimeMillis());
+            task.activeChest = null;
+            return true;
+        }
+        if (!hasOpenStorageContainer(player)) {
+            if (task.phaseWaitTicks % 40 == 0) useOrPlace(mc, player, chest.x, chest.y, chest.z, 1);
+            if (++task.phaseWaitTicks > MAX_OPEN_WAIT_TICKS) task.activeChest = null;
+            return true;
+        }
+        if (!containerSync.isSettled()) return awaitServer(player, task);
+        task.pendingStash = unused;
+        task.pendingStashCount = unused.getStack().stackSize;
+        containerSync.click(mc, player.openContainer.windowId, unused.slotNumber, 0, 1);
+        return true;
+    }
+
+    private ChestKey nextStashChest(EntityClientPlayerMP player, ClientTask task) {
+        if (task.stashTried.size() >= MAX_STASH_CHESTS) return null;
+        List<StorageMemory.Chest> chests = usableChests(player);
+        sortByTravel(player, chests);
+        for (StorageMemory.Chest chest : chests) if (!task.stashTried.contains(chest.key)) return chest.key;
+        return null;
     }
 
     private boolean retrieveCraftResources(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
         if (task.pendingRetrieval != null) {
-            if (task.phaseWaitTicks-- > 0) return true;
+            if (!containerSync.isSettled()) {
+                if (++task.phaseWaitTicks > MAX_SYNC_WAIT_TICKS)
+                    return failCraft(player, task, "The server did not answer the storage transfer");
+                return true;
+            }
             StackKey retrieved = task.pendingRetrieval;
             int moved = countCraftingKey(player, retrieved) - task.retrievalCountBefore;
             if (moved <= 0) return failCraft(player, task, "Storage transfer was not confirmed; inventory may be full");
@@ -1193,7 +2078,7 @@ public class ClientBotController {
                 .intValue() - moved;
             if (remaining <= 0) task.requiredChestItems.remove(retrieved);
             else task.requiredChestItems.put(retrieved, Integer.valueOf(remaining));
-            captureOpenStorage(mc, player, task.activeChest);
+            captureOpenStorage(mc, player, task.activeChest, false);
             task.pendingRetrieval = null;
             task.phaseWaitTicks = 0;
             return true;
@@ -1207,54 +2092,69 @@ public class ClientBotController {
             updateAction(task, "verifying_retrieval", "Verifying retrieved ingredients with the server");
             return true;
         }
+        // The chest just used may not hold the next item; memory follows every transfer, so it says where to go.
+        if (task.activeChest != null && !remembersItem(task.activeChest, needed)) task.activeChest = null;
         if (task.activeChest == null) {
             if (player.openContainer != player.inventoryContainer) player.closeScreen();
-            task.activeChest = findTrustedChestWith(needed);
+            task.activeChest = findStoredChestWith(player, needed);
+            task.activeChestOpened = false;
             task.phaseWaitTicks = 0;
-            resetInteractionMovement(task);
             if (task.activeChest == null)
-                return failCraft(player, task, "Planned chest item is no longer available: " + needed.canonical());
+                return replanFromStorage(player, task, "No remembered chest still holds " + needed.canonical());
         }
         ChestKey chest = task.activeChest;
-        updateAction(
-            task,
-            "retrieving",
-            "Retrieving " + needed.canonical() + " from " + chest.x + "," + chest.y + "," + chest.z);
-        if (moveToInteraction(mc, player, new BlockPos(chest.x, chest.y, chest.z), 2.5D)) {
-            if (interactionMovementTimedOut(task, player)) return failCraft(
-                player,
-                task,
-                "Navigation timed out while approaching required storage at " + chest.x
-                    + ","
-                    + chest.y
-                    + ","
-                    + chest.z);
+        String at = chest.x + "," + chest.y + "," + chest.z;
+        updateAction(task, "retrieving", "Retrieving " + needed.canonical() + " from " + at);
+        PlayerNavigator.Step approach = approachBlock(mc, player, chest.x, chest.y, chest.z);
+        if (approach == PlayerNavigator.Step.MOVING) return true;
+        if (approach == PlayerNavigator.Step.FAILED) {
+            storage.markUnreachable(chest, System.currentTimeMillis());
+            return replanFromStorage(player, task, "Cannot reach storage at " + at + ": " + navigator.getFailure());
+        }
+        IInventory inventory = chestInventory(mc, chest);
+        if (inventory == null) {
+            storage.forget(chest);
+            return replanFromStorage(player, task, "Storage disappeared at " + at);
+        }
+        if (!hasOpenStorageContainer(player)) {
+            if (task.phaseWaitTicks % 40 == 0) useOrPlace(mc, player, chest.x, chest.y, chest.z, 1);
+            task.phaseWaitTicks++;
+            if (task.phaseWaitTicks > MAX_OPEN_WAIT_TICKS) {
+                storage.markUnreachable(chest, System.currentTimeMillis());
+                return replanFromStorage(player, task, "Could not open storage at " + at);
+            }
             return true;
         }
-        resetInteractionMovement(task);
-        if (!isAtInteractionPosition(mc.theWorld, player, new BlockPos(chest.x, chest.y, chest.z), 2.5D))
-            return failCraft(
-                player,
-                task,
-                "No navigable path to required storage at " + chest.x + "," + chest.y + "," + chest.z);
-        IInventory inventory = chestInventory(mc, chest);
-        if (inventory == null)
-            return failCraft(player, task, "Storage disappeared at " + chest.x + "," + chest.y + "," + chest.z);
-        if (!hasOpenStorageContainer(player)) {
-            if (task.phaseWaitTicks % 20 == 0) useOrPlace(mc, player, chest.x, chest.y, chest.z, 1);
-            task.phaseWaitTicks++;
-            if (task.phaseWaitTicks > 80)
-                return failCraft(player, task, "Could not open storage at " + chest.x + "," + chest.y + "," + chest.z);
-            return true;
+        if (!task.activeChestOpened) {
+            // The first look confirms or corrects what the plan believed about this chest.
+            task.activeChestOpened = true;
+            captureOpenStorage(mc, player, chest, true);
         }
         task.retrievalCountBefore = countCraftingKey(player, needed);
-        if (!shiftClickMatchingChestStack(mc, player, needed)) {
-            captureOpenStorage(mc, player, chest);
-            task.activeChest = null;
-            return true;
-        }
+        if (!shiftClickMatchingChestStack(mc, player, needed))
+            return replanFromStorage(player, task, "Storage at " + at + " no longer holds " + needed.canonical());
         task.pendingRetrieval = needed;
-        task.phaseWaitTicks = 4;
+        task.phaseWaitTicks = 0;
+        return true;
+    }
+
+    /**
+     * Remembered storage differed from the world: plan again from what is known now, keeping what was already
+     * retrieved. A few corrections are expected after time away; more mean storage keeps changing under the bot.
+     */
+    private boolean replanFromStorage(EntityClientPlayerMP player, ClientTask task, String reason) {
+        if (player.openContainer != player.inventoryContainer) player.closeScreen();
+        task.activeChest = null;
+        if (task.storageReplans >= MAX_STORAGE_REPLANS) return failCraft(
+            player,
+            task,
+            reason + "; storage differed from memory " + MAX_STORAGE_REPLANS + " times during this craft");
+        task.storageReplans++;
+        task.craftPlan = null;
+        task.requiredChestItems.clear();
+        task.craftPhase = CraftPhase.PLANNING;
+        task.phaseWaitTicks = 5;
+        updateAction(task, "replanning", reason + "; planning again from updated storage");
         return true;
     }
 
@@ -1270,14 +2170,20 @@ public class ClientBotController {
         return !(player.openContainer instanceof ContainerWorkbench);
     }
 
-    private void captureOpenStorage(Minecraft mc, EntityClientPlayerMP player, ChestKey key) {
-        chestCache.put(key, snapshotOpenStorage(player, mc.theWorld.getTotalWorldTime()));
-        chestCacheDirty = true;
-        recomputeCachedTotals();
+    /**
+     * Records the open storage's contents. A first look ({@code compare}) counts a difference from memory as a
+     * mismatch; later captures follow the bot's own transfers.
+     */
+    private void captureOpenStorage(Minecraft mc, EntityClientPlayerMP player, ChestKey key, boolean compare) {
+        storage.record(
+            key,
+            blockId(mc.theWorld, key.x, key.y, key.z),
+            openStorageItems(player),
+            System.currentTimeMillis(),
+            compare);
     }
 
-    private ChestSnapshot snapshotOpenStorage(EntityClientPlayerMP player, long when) {
-        Map<String, Integer> counts = new HashMap<String, Integer>();
+    private Map<StackKey, Integer> openStorageItems(EntityClientPlayerMP player) {
         Map<StackKey, Integer> exactCounts = new HashMap<StackKey, Integer>();
         List slots = player.openContainer.inventorySlots;
         for (int i = 0; i < slots.size(); i++) {
@@ -1287,12 +2193,9 @@ public class ClientBotController {
             if (slot.inventory == player.inventory) continue;
             ItemStack stack = slot.getStack();
             if (stack == null || stack.stackSize <= 0) continue;
-            String itemKey = stackKey(stack) + ":" + stack.getItemDamage();
-            Integer current = counts.get(itemKey);
-            counts.put(itemKey, Integer.valueOf((current == null ? 0 : current.intValue()) + stack.stackSize));
             addStock(exactCounts, craftingKey(stack), stack.stackSize);
         }
-        return new ChestSnapshot(counts, exactCounts, when, true);
+        return exactCounts;
     }
 
     private StackKey firstRequiredItem(Map<StackKey, Integer> required) {
@@ -1303,15 +2206,39 @@ public class ClientBotController {
         return null;
     }
 
-    private ChestKey findTrustedChestWith(StackKey needed) {
-        for (Map.Entry<ChestKey, ChestSnapshot> entry : chestCache.entrySet()) {
-            if (!entry.getValue().trusted) continue;
-            for (Map.Entry<StackKey, Integer> item : entry.getValue().exactItems.entrySet()) {
-                if (needed.matches(item.getKey()) && item.getValue()
-                    .intValue() > 0) return entry.getKey();
+    private static boolean hasRoomFor(EntityClientPlayerMP player, ItemStack stack) {
+        for (ItemStack held : player.inventory.mainInventory) {
+            if (held == null) return true;
+            if (held.isItemEqual(stack) && ItemStack.areItemStackTagsEqual(held, stack)
+                && held.stackSize + stack.stackSize <= held.getMaxStackSize()) return true;
+        }
+        return false;
+    }
+
+    private boolean remembersItem(ChestKey key, StackKey needed) {
+        StorageMemory.Chest chest = storage.get(key);
+        if (chest == null) return false;
+        for (Map.Entry<StackKey, Integer> item : chest.items.entrySet())
+            if (needed.matches(item.getKey()) && item.getValue()
+                .intValue() > 0) return true;
+        return false;
+    }
+
+    /** A usable chest remembered to hold the item: one verified this session if any, else the nearest. */
+    private ChestKey findStoredChestWith(EntityClientPlayerMP player, StackKey needed) {
+        List<StorageMemory.Chest> chests = usableChests(player);
+        sortByTravel(player, chests);
+        StorageMemory.Chest believed = null;
+        for (StorageMemory.Chest chest : chests) {
+            for (Map.Entry<StackKey, Integer> item : chest.items.entrySet()) {
+                if (!needed.matches(item.getKey()) || item.getValue()
+                    .intValue() <= 0) continue;
+                if (chest.state == StorageMemory.State.VERIFIED) return chest.key;
+                if (believed == null) believed = chest;
+                break;
             }
         }
-        return null;
+        return believed == null ? null : believed.key;
     }
 
     private boolean shiftClickMatchingChestStack(Minecraft mc, EntityClientPlayerMP player, StackKey needed) {
@@ -1322,7 +2249,7 @@ public class ClientBotController {
             Slot slot = (Slot) object;
             ItemStack stack = slot.getStack();
             if (slot.inventory == player.inventory || stack == null || !needed.matches(craftingKey(stack))) continue;
-            mc.playerController.windowClick(player.openContainer.windowId, slot.slotNumber, 0, 1, player);
+            containerSync.click(mc, player.openContainer.windowId, slot.slotNumber, 0, 1);
             return true;
         }
         return false;
@@ -1340,8 +2267,17 @@ public class ClientBotController {
         CraftPlan.Step step = task.craftPlan.getSteps()
             .get(task.craftStepIndex);
         RecipeDefinition recipe = step.getRecipe();
-        if (recipe.getStation() != dev.nottambok.gtnhaibot.client.crafting.RecipeStation.PLAYER_2X2
-            && recipe.getStation() != dev.nottambok.gtnhaibot.client.crafting.RecipeStation.CRAFTING_TABLE)
+        if (recipe.getStation() == RecipeStation.FLUID_CONTAINER) {
+            // The machine step that needs the fluid pours the containers itself.
+            task.craftStepIndex++;
+            task.craftRepeatIndex = 0;
+            task.executionStage = CraftExecutionStage.PREPARE_STATION;
+            return true;
+        }
+        if (recipe.getStation() == RecipeStation.FLUID_SOURCE) return runFluidSourceStep(mc, player, task, step);
+        if (recipe.getStation() == RecipeStation.FURNACE) return runFurnaceStep(mc, player, task, step);
+        if (recipe.getStation() == RecipeStation.GREGTECH) return runMachineStep(mc, player, task, step);
+        if (recipe.getStation() != RecipeStation.PLAYER_2X2 && recipe.getStation() != RecipeStation.CRAFTING_TABLE)
             return failCraft(player, task, "No executor for recipe station " + recipe.getStationId());
         if (!prepareCraftingContainer(mc, player, task, recipe)) {
             TrackedAction action = trackedAction(task);
@@ -1349,7 +2285,9 @@ public class ClientBotController {
         }
         if (task.executionStage == CraftExecutionStage.CLEAR_GRID) {
             if (shiftClickFirstGridStack(mc, player)) return true;
+            if (!containerSync.isSettled()) return awaitServer(player, task);
             task.craftSlotIndex = 0;
+            task.rejectionsBefore = containerSync.getRejections();
             task.executionStage = CraftExecutionStage.PLACE_INGREDIENTS;
         }
         if (task.executionStage == CraftExecutionStage.PLACE_INGREDIENTS) {
@@ -1372,21 +2310,31 @@ public class ClientBotController {
             task.executionStage = CraftExecutionStage.WAIT_OUTPUT;
         }
         if (task.executionStage == CraftExecutionStage.WAIT_OUTPUT) {
+            if (!containerSync.isSettled()) return awaitServer(player, task);
+            if (containerSync.getRejections() > task.rejectionsBefore) return failCraft(
+                player,
+                task,
+                "The server rejected the ingredient placement for " + recipe.getId() + "; the grid was resynced");
+            // The grid is now server-confirmed, so a missing or different output means the server's recipe differs.
             ItemStack output = outputSlot(player).getStack();
             if (output == null || !recipe.getOutput()
-                .matches(craftingKey(output))) {
-                task.phaseWaitTicks++;
-                if (task.phaseWaitTicks > 20) return rejectRecipeAndReplan(mc, player, task, recipe);
-                return true;
-            }
+                .matches(craftingKey(output)))
+                return rejectRecipeAndReplan(mc, player, task, recipe, serverRejected(recipe));
+            if (!hasRoomFor(player, output)) return failCraft(
+                player,
+                task,
+                "The inventory is full, so the crafted " + recipe.getOutput()
+                    .canonical() + " has nowhere to go; free some inventory slots");
             task.outputCountBefore = countCraftingKey(player, recipe.getOutput());
-            mc.playerController.windowClick(player.openContainer.windowId, outputSlot(player).slotNumber, 0, 1, player);
-            task.phaseWaitTicks = 4;
+            containerSync.click(mc, player.openContainer.windowId, outputSlot(player).slotNumber, 0, 1);
+            task.phaseWaitTicks = 0;
             task.executionStage = CraftExecutionStage.VERIFY_OUTPUT;
             return true;
         }
         if (task.executionStage == CraftExecutionStage.VERIFY_OUTPUT) {
-            if (task.phaseWaitTicks-- > 0) return true;
+            if (!containerSync.isSettled()) return awaitServer(player, task);
+            if (containerSync.getRejections() > task.rejectionsBefore)
+                return rejectRecipeAndReplan(mc, player, task, recipe, serverRejected(recipe));
             if (countCraftingKey(player, recipe.getOutput()) <= task.outputCountBefore)
                 return failCraft(player, task, "Server did not confirm crafted output for " + recipe.getId());
             task.craftRepeatIndex++;
@@ -1396,6 +2344,7 @@ public class ClientBotController {
             }
             task.executionStage = CraftExecutionStage.PREPARE_STATION;
             task.craftSlotIndex = 0;
+            task.phaseWaitTicks = 0;
             updateAction(
                 task,
                 "crafting",
@@ -1407,20 +2356,279 @@ public class ClientBotController {
         return true;
     }
 
+    /**
+     * An unattended bot cannot fight, so it leaves when a hostile mob gets close or health runs low. What happened is
+     * kept for the companion, which sees it in the snapshot (also after the player reconnects) and in the failed
+     * actions. The bot never reconnects by itself.
+     */
+    private void disconnectForSafety(final Minecraft mc, String reason) {
+        if (lastInterruption != null) return;
+        JsonObject interruption = new JsonObject();
+        interruption.addProperty("reason", reason);
+        interruption.addProperty("time", System.currentTimeMillis());
+        interruption.addProperty("x", MathHelper.floor_double(mc.thePlayer.posX));
+        interruption.addProperty("y", MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D));
+        interruption.addProperty("z", MathHelper.floor_double(mc.thePlayer.posZ));
+        interruption.addProperty("dimension", mc.theWorld.provider.dimensionId);
+        synchronized (this) {
+            ClientTask active = tasks.peek();
+            if (active != null && active.actionId != null) interruption.addProperty("actionId", active.actionId);
+        }
+        lastInterruption = interruption;
+        lastCompanionActionMs = 0L;
+        System.out.println("[GTNH AI Bot] Disconnecting for safety: " + reason);
+        // Leave between ticks, as the pause menu does, so other mods never see the world vanish mid-tick.
+        mc.func_152344_a(new Runnable() {
+
+            @Override
+            public void run() {
+                if (mc.theWorld == null) return;
+                mc.theWorld.sendQuittingDisconnectingPacket();
+                mc.loadWorld((WorldClient) null);
+                mc.displayGuiScreen(new GuiMainMenu());
+            }
+        });
+    }
+
+    /**
+     * Eats between movements when hungry, including the walks between chests of a craft; container work and recipe
+     * execution are never interrupted.
+     */
+    private void scheduleAutoEat(EntityClientPlayerMP player) {
+        if (autoEatCooldown > 0) {
+            autoEatCooldown--;
+            return;
+        }
+        if (player.getFoodStats()
+            .getFoodLevel() > Survival.AUTO_EAT_FOOD_LEVEL) return;
+        synchronized (this) {
+            ClientTask current = tasks.peek();
+            // With no task running, an open screen is one a finished action left behind; eating closes it.
+            if (current != null && (!canPauseToEat(current) || player.openContainer != player.inventoryContainer))
+                return;
+            if (Survival.findFood(player, null) < 0) {
+                autoEatCooldown = AUTO_EAT_RETRY_TICKS;
+                return;
+            }
+            tasks.addFirst(ClientTask.eat(null));
+        }
+        navigator.reset();
+        autoEatCooldown = AUTO_EAT_RETRY_TICKS;
+    }
+
+    private static boolean canPauseToEat(ClientTask task) {
+        // A use or place walks until it clicks, and finishes with the click.
+        if (task.kind == TaskKind.GOTO || task.kind == TaskKind.FOLLOW
+            || task.kind == TaskKind.USE
+            || task.kind == TaskKind.PLACE) return true;
+        if (task.kind != TaskKind.CRAFT || task.pendingRetrieval != null) return false;
+        if (task.craftPhase == CraftPhase.NEW || task.craftPhase == CraftPhase.PLANNING) return true;
+        // Walking to a chest, not while waiting for one to open.
+        return (task.craftPhase == CraftPhase.SCANNING_STORAGE || task.craftPhase == CraftPhase.RETRIEVING)
+            && task.phaseWaitTicks == 0;
+    }
+
+    /**
+     * Crafts and long walks start with a food reserve when the inventory runs low and storage is known to hold food.
+     */
+    private boolean needsFoodReserve(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        if (task.foodFetch || mc.playerController.isInCreativeMode()) return false;
+        if (task.kind == TaskKind.GOTO) {
+            double dx = task.x + 0.5D - player.posX;
+            double dz = task.z + 0.5D - player.posZ;
+            if (dx * dx + dz * dz < LONG_TRIP_BLOCKS * LONG_TRIP_BLOCKS) return false;
+        } else if (task.kind != TaskKind.CRAFT) return false;
+        return Survival.lowOnFood(player);
+    }
+
+    /** Queues a fetch of safe food from the nearest remembered chest holding some, ahead of the given task. */
+    private boolean queueFoodFetch(EntityClientPlayerMP player, ClientTask task) {
+        long now = System.currentTimeMillis();
+        List<StorageMemory.Chest> chests = chestsInDimension(player.worldObj.provider.dimensionId);
+        sortByTravel(player, chests);
+        for (StorageMemory.Chest chest : chests) {
+            if (!chest.knowsContents() || chest.isUnreachable(now)) continue;
+            // The chest's food that restores the most now: Spice of Life makes foods eaten often worth little.
+            Map.Entry<StackKey, Integer> item = null;
+            int bestHunger = MIN_FETCH_HUNGER - 1;
+            for (Map.Entry<StackKey, Integer> entry : chest.items.entrySet()) {
+                StackKey key = entry.getKey();
+                Object food = Item.itemRegistry.getObject(key.getItemId());
+                if (key.getNbt()
+                    .length() > 0 || !(food instanceof Item)) continue;
+                int hunger = Survival.worthEating(player, new ItemStack((Item) food, 1, key.getDamage()));
+                if (hunger > bestHunger) {
+                    bestHunger = hunger;
+                    item = entry;
+                }
+            }
+            if (item != null) {
+                StackKey key = item.getKey();
+                String query = key.getItemId() + "@" + key.getDamage();
+                ClientTask fetch = ClientTask
+                    .craft(query, countByQuery(player, query) + Math.min(FOOD_FETCH_ITEMS, item.getValue()));
+                fetch.foodFetch = true;
+                fetch.foodChecked = true;
+                synchronized (this) {
+                    tasks.addFirst(fetch);
+                }
+                navigator.reset();
+                updateAction(
+                    task,
+                    "fetching_food",
+                    "Low on food; fetching " + query
+                        + " from storage at "
+                        + chest.key.x
+                        + ","
+                        + chest.key.y
+                        + ","
+                        + chest.key.z);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Eats by sending the use-item packet directly. The vanilla client cancels eating on every tick the use key is not
+     * physically held, but the server finishes eating by itself once it has started.
+     */
+    private boolean runEat(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        if (task.eatStage == 0) {
+            if (!player.getFoodStats()
+                .needFood()) return failTask(player, task, "The player is not hungry");
+            int slot = Survival.findFood(player, task.itemQuery);
+            if (slot < 0) return failTask(
+                player,
+                task,
+                task.itemQuery == null
+                    ? "There is no food in the inventory worth eating; foods eaten often restore little, so a different"
+                        + " food is needed"
+                    : "No food matches " + task.itemQuery);
+            ItemStack food = player.inventory.mainInventory[slot];
+            task.eatTicks = Survival.eatingTicks(player, food);
+            if (task.eatTicks <= 0) return failTask(player, task, "Minecraft refused to eat " + food.getDisplayName());
+            if (task.eatTicks > Survival.MAX_EATING_TICKS) return failTask(
+                player,
+                task,
+                "Eating " + food.getDisplayName()
+                    + " would take "
+                    + task.eatTicks / 20
+                    + " seconds, since it was eaten often lately; a different food is needed");
+            // Eating needs no screen; one left open by a finished action is closed first.
+            if (player.openContainer != player.inventoryContainer) player.closeScreen();
+            task.foodKey = craftingKey(food);
+            task.foodBefore = countCraftingKey(player, task.foodKey);
+            task.hungerBefore = player.getFoodStats()
+                .getFoodLevel();
+            if (slot < 9) player.inventory.currentItem = slot;
+            else containerSync.click(mc, player.inventoryContainer.windowId, slot, player.inventory.currentItem, 2);
+            task.eatStage = 1;
+            task.phaseWaitTicks = 0;
+            return true;
+        }
+        if (task.eatStage == 1) {
+            // The held-item change is sent at the start of the next tick, before the use packet below.
+            if (!containerSync.isSettled()) return ++task.phaseWaitTicks <= MAX_SYNC_WAIT_TICKS
+                || failTask(player, task, "The server did not answer the hotbar swap");
+            ItemStack held = player.inventory.getCurrentItem();
+            if (!Survival.isFood(held)) return failTask(player, task, "Could not hold the food");
+            mc.getNetHandler()
+                .addToSendQueue(new C08PacketPlayerBlockPlacement(-1, -1, -1, 255, held, 0F, 0F, 0F));
+            task.eatStage = 2;
+            task.phaseWaitTicks = 0;
+            return true;
+        }
+        int hunger = player.getFoodStats()
+            .getFoodLevel();
+        if (hunger > task.hungerBefore || countCraftingKey(player, task.foodKey) < task.foodBefore) {
+            TrackedAction tracked = trackedAction(task);
+            if (tracked != null)
+                tracked.complete("Ate " + task.foodKey.canonical() + "; hunger " + task.hungerBefore + " -> " + hunger);
+            return false;
+        }
+        if (++task.phaseWaitTicks > task.eatTicks + EAT_LATENCY_TICKS) {
+            // Stop the server's eating, which would otherwise go on until the held item changes.
+            mc.getNetHandler()
+                .addToSendQueue(new C07PacketPlayerDigging(5, 0, 0, 0, 255));
+            return failTask(player, task, "The server did not finish eating");
+        }
+        return true;
+    }
+
+    /**
+     * Walks over the items the broken block dropped: they are only picked up within about a block of the player, and
+     * mining happens from up to arm's reach away.
+     */
+    private boolean collectDrops(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        task.collectTicks++;
+        EntityItem drop = nearestDrop(mc.theWorld, task.x + 0.5D, task.y + 0.5D, task.z + 0.5D);
+        TrackedAction tracked = trackedAction(task);
+        if (drop == null) {
+            if (task.collectTicks < DROP_SPAWN_TICKS) return true;
+            if (tracked != null) tracked.complete("Broke the block and picked up its drops");
+            return false;
+        }
+        if (task.collectTicks > MAX_COLLECT_TICKS) {
+            if (tracked != null) tracked.complete("Broke the block; some drops were not picked up");
+            return false;
+        }
+        Pos at = new Pos(
+            MathHelper.floor_double(drop.posX),
+            MathHelper.floor_double(drop.boundingBox.minY + 0.01D),
+            MathHelper.floor_double(drop.posZ));
+        PlayerNavigator.Step step = navigator
+            .tick(mc.theWorld, player, Goal.standAt(at), "collect " + drop.getEntityId());
+        if (step == PlayerNavigator.Step.FAILED) {
+            if (tracked != null)
+                tracked.complete("Broke the block; could not reach its drops: " + navigator.getFailure());
+            return false;
+        }
+        return true;
+    }
+
+    private static EntityItem nearestDrop(World world, double x, double y, double z) {
+        EntityItem nearest = null;
+        double nearestSq = DROP_SEARCH_RADIUS * DROP_SEARCH_RADIUS;
+        for (Object o : world.loadedEntityList) {
+            if (!(o instanceof EntityItem) || ((EntityItem) o).isDead) continue;
+            EntityItem item = (EntityItem) o;
+            double distanceSq = item.getDistanceSq(x, y, z);
+            if (distanceSq < nearestSq) {
+                nearest = item;
+                nearestSq = distanceSq;
+            }
+        }
+        return nearest;
+    }
+
+    private boolean awaitServer(EntityClientPlayerMP player, ClientTask task) {
+        if (++task.phaseWaitTicks > MAX_SYNC_WAIT_TICKS)
+            return failCraft(player, task, "The server did not answer the crafting grid clicks");
+        return true;
+    }
+
+    private static String serverRejected(RecipeDefinition recipe) {
+        return "Server rejected " + recipe.getId() + " from " + recipe.getProvider();
+    }
+
+    /** Leaves out a recipe that failed in the world for the rest of the session and plans another route. */
     private boolean rejectRecipeAndReplan(Minecraft mc, EntityClientPlayerMP player, ClientTask task,
-        RecipeDefinition recipe) {
-        task.rejectedRecipeCount++;
-        if (task.rejectedRecipeCount > 8) return failCraft(
-            player,
-            task,
-            "Too many loaded crafting recipes were rejected by the server; last recipe " + recipe.getId()
-                + " from "
-                + recipe.getProvider());
+        RecipeDefinition recipe, String why) {
+        if (task.rejectedRecipeCount >= 8) return replanCraft(mc, player, task, why);
         recipeIndex.getCatalog()
             .disable(recipe.getId());
         task.lastRejectedRecipeId = recipe.getId();
+        return replanCraft(mc, player, task, why + "; trying the next loaded recipe");
+    }
+
+    /** Plans the craft again from the inventory, chests, and tanks as they are now. */
+    private boolean replanCraft(Minecraft mc, EntityClientPlayerMP player, ClientTask task, String why) {
+        task.rejectedRecipeCount++;
+        if (task.rejectedRecipeCount > 8)
+            return failCraft(player, task, "Too many recipes failed in the world; last: " + why);
         clearOpenCraftingGrid(mc, player);
-        if (player.openContainer != player.inventoryContainer) player.closeScreen();
+        if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
         task.craftPlan = null;
         task.craftPhase = CraftPhase.PLANNING;
         task.phaseWaitTicks = 4;
@@ -1428,10 +2636,7 @@ public class ClientBotController {
         task.craftRepeatIndex = 0;
         task.craftSlotIndex = 0;
         task.executionStage = CraftExecutionStage.PREPARE_STATION;
-        updateAction(
-            task,
-            "replanning",
-            "Server rejected " + recipe.getId() + " from " + recipe.getProvider() + "; trying the next loaded recipe");
+        updateAction(task, "replanning", why);
         return true;
     }
 
@@ -1444,48 +2649,1147 @@ public class ClientBotController {
         if (recipe.getStation() == dev.nottambok.gtnhaibot.client.crafting.RecipeStation.PLAYER_2X2) {
             if (player.openContainer != player.inventoryContainer) player.closeScreen();
             if (!(player.openContainer instanceof ContainerPlayer)) return false;
-            if (task.executionStage == CraftExecutionStage.PREPARE_STATION)
+            if (task.executionStage == CraftExecutionStage.PREPARE_STATION) {
                 task.executionStage = CraftExecutionStage.CLEAR_GRID;
+                task.phaseWaitTicks = 0;
+            }
             return true;
         }
         if (player.openContainer instanceof ContainerWorkbench) {
-            if (task.executionStage == CraftExecutionStage.PREPARE_STATION)
+            if (task.executionStage == CraftExecutionStage.PREPARE_STATION) {
                 task.executionStage = CraftExecutionStage.CLEAR_GRID;
+                task.phaseWaitTicks = 0;
+            }
             return true;
         }
         if (task.craftingTable == null) {
             task.craftingTable = nearestBlock(player, "minecraft:crafting_table");
-            resetInteractionMovement(task);
             if (task.craftingTable == null) {
                 failCraft(player, task, "No nearby crafting table is available for " + recipe.getId());
                 return false;
             }
         }
+        openStation(mc, player, task, task.craftingTable, "crafting table");
+        return false;
+    }
+
+    /**
+     * Walks to a station block and right-clicks it until its container opens. Returns false once the craft has failed.
+     */
+    private boolean openStation(Minecraft mc, EntityClientPlayerMP player, ClientTask task, BlockPos at, String name) {
+        updateAction(task, "opening_station", "Opening " + name + " at " + at.x + "," + at.y + "," + at.z);
+        PlayerNavigator.Step approach = approachBlock(mc, player, at.x, at.y, at.z);
+        if (approach == PlayerNavigator.Step.MOVING) return true;
+        if (approach == PlayerNavigator.Step.FAILED)
+            return failCraft(player, task, "Cannot reach the nearby " + name + ": " + navigator.getFailure());
+        if (task.phaseWaitTicks % 40 == 0) useOrPlace(mc, player, at.x, at.y, at.z, 1);
+        if (++task.phaseWaitTicks > MAX_OPEN_WAIT_TICKS)
+            return failCraft(player, task, "Could not open the nearby " + name);
+        return true;
+    }
+
+    /**
+     * Runs one furnace step: loads the planned inputs and fuel with exact clicks (a shift-click sends logs to the input
+     * slot even when they are meant as fuel), collects each output as it finishes, and ends when every input is
+     * smelted.
+     */
+    private boolean runFurnaceStep(Minecraft mc, EntityClientPlayerMP player, ClientTask task, CraftPlan.Step step) {
+        RecipeDefinition recipe = step.getRecipe();
+        if (!(player.openContainer instanceof ContainerFurnace)) {
+            if (task.furnace == null) task.furnace = nearestFurnace(player);
+            if (task.furnace == null)
+                return failCraft(player, task, "No nearby furnace is available for " + recipe.getId());
+            if (player.openContainer != player.inventoryContainer) player.closeScreen();
+            return openStation(mc, player, task, task.furnace, "furnace");
+        }
+        if (!containerSync.isSettled()) return awaitServer(player, task);
+        List slots = player.openContainer.inventorySlots;
+        Slot input = (Slot) slots.get(0);
+        Slot fuelSlot = (Slot) slots.get(1);
+        Slot output = (Slot) slots.get(2);
+        IngredientRequirement ingredient = recipe.getSlots()
+            .get(0);
+        if (task.executionStage == CraftExecutionStage.PREPARE_STATION) {
+            ItemStack busy = input.getStack();
+            if (busy != null && !matchesAny(ingredient.getAlternatives(), craftingKey(busy))) return failCraft(
+                player,
+                task,
+                "The furnace at " + task.furnace.x
+                    + ","
+                    + task.furnace.y
+                    + ","
+                    + task.furnace.z
+                    + " is busy smelting "
+                    + stackKey(busy));
+            task.smeltsToLoad = step.getCrafts();
+            task.fuelToLoad = new LinkedHashMap<StackKey, Integer>(step.getFuel());
+            task.outputCountBefore = countCraftingKey(player, recipe.getOutput());
+            task.rejectionsBefore = containerSync.getRejections();
+            task.phaseWaitTicks = 0;
+            task.furnaceProgress = -1;
+            task.executionStage = CraftExecutionStage.SMELTING;
+            updateAction(task, "smelting", "Smelting " + step.getCrafts() + " x " + recipe.getOutput());
+        }
+        if (containerSync.getRejections() > task.rejectionsBefore)
+            return failCraft(player, task, "The server rejected a furnace transfer for " + recipe.getId());
+        int window = player.openContainer.windowId;
+        if (output.getStack() != null) {
+            // Collect whatever finished, so the next smelt has room; a settled click that left it there found no room.
+            if (++task.collectAttempts > 3)
+                return failCraft(player, task, "The inventory is full; cannot take the furnace output");
+            containerSync.click(mc, window, output.slotNumber, 0, 1);
+            return true;
+        }
+        task.collectAttempts = 0;
+        if (task.smeltsToLoad > 0) {
+            int moved = loadSlot(mc, player, input, ingredient.getAlternatives(), task.smeltsToLoad);
+            if (moved < 0)
+                return failCraft(player, task, "Planned furnace input is not in the inventory for " + recipe.getId());
+            if (moved > 0) {
+                task.smeltsToLoad -= moved;
+                return true;
+            }
+        }
+        if (!task.fuelToLoad.isEmpty()) {
+            Map.Entry<StackKey, Integer> next = task.fuelToLoad.entrySet()
+                .iterator()
+                .next();
+            int moved = loadSlot(
+                mc,
+                player,
+                fuelSlot,
+                Collections.singletonList(next.getKey()),
+                next.getValue()
+                    .intValue());
+            if (moved < 0)
+                return failCraft(player, task, "Planned furnace fuel is not in the inventory: " + next.getKey());
+            if (moved > 0) {
+                int remaining = next.getValue()
+                    .intValue() - moved;
+                if (remaining > 0) next.setValue(Integer.valueOf(remaining));
+                else task.fuelToLoad.remove(next.getKey());
+                return true;
+            }
+        }
+        if (task.smeltsToLoad == 0 && input.getStack() == null) {
+            int produced = countCraftingKey(player, recipe.getOutput()) - task.outputCountBefore;
+            int expected = step.getCrafts() * recipe.getOutputCount();
+            if (produced < expected) return failCraft(
+                player,
+                task,
+                "The furnace produced " + produced + " of " + expected + " " + recipe.getOutput());
+            player.closeScreen();
+            task.craftStepIndex++;
+            task.craftRepeatIndex = 0;
+            task.executionStage = CraftExecutionStage.PREPARE_STATION;
+            task.phaseWaitTicks = 0;
+            updateAction(
+                task,
+                "crafting",
+                "Completed recipe step " + task.craftStepIndex
+                    + " of "
+                    + task.craftPlan.getSteps()
+                        .size());
+            return true;
+        }
+        // The container's furnace mirrors the server's progress bars while the GUI is open.
+        TileEntityFurnace furnace = input.inventory instanceof TileEntityFurnace ? (TileEntityFurnace) input.inventory
+            : null;
+        int cookTime = furnace == null ? 0 : furnace.furnaceCookTime;
+        int progress = (input.getStack() == null ? 0 : input.getStack().stackSize) * CraftPlanner.SMELT_TICKS
+            + cookTime;
+        if (progress != task.furnaceProgress) {
+            task.furnaceProgress = progress;
+            task.phaseWaitTicks = 0;
+            return true;
+        }
+        if (++task.phaseWaitTicks <= FURNACE_STALL_TICKS) return true;
+        // Hand the unsmelted input back before giving up, so it is not stranded in the furnace.
+        if (input.getStack() != null) containerSync.click(mc, window, input.slotNumber, 0, 1);
+        boolean burning = furnace != null && furnace.furnaceBurnTime > 0;
+        return failCraft(
+            player,
+            task,
+            burning ? "The furnace is not smelting " + ingredient.getAlternatives()
+                .get(0) + "; the server may not have this recipe" : "The furnace ran out of fuel");
+    }
+
+    /**
+     * Moves up to count items matching the keys from the inventory into a station slot, stacking onto what the slot
+     * holds. Returns how many moved, 0 when the slot has no room for them yet, or -1 when the inventory has none.
+     */
+    private int loadSlot(Minecraft mc, EntityClientPlayerMP player, Slot target, List<StackKey> keys, int count) {
+        ItemStack present = target.getStack();
+        Slot source = null;
+        boolean inInventory = false;
+        for (Object object : player.openContainer.inventorySlots) {
+            Slot slot = (Slot) object;
+            ItemStack stack = slot.getStack();
+            if (!GregTechMachines.isPlayerSlot(slot, player.inventory) || stack == null
+                || !matchesAny(keys, craftingKey(stack))) continue;
+            inInventory = true;
+            if (present == null || present.isItemEqual(stack) && ItemStack.areItemStackTagsEqual(present, stack)) {
+                source = slot;
+                break;
+            }
+        }
+        if (!inInventory) return -1;
+        if (source == null) return 0;
+        ItemStack stack = source.getStack();
+        int limit = Math.min(target.getSlotStackLimit(), stack.getMaxStackSize());
+        int moving = Math.min(count, Math.min(stack.stackSize, limit - (present == null ? 0 : present.stackSize)));
+        if (moving <= 0) return 0;
+        int window = player.openContainer.windowId;
+        containerSync.click(mc, window, source.slotNumber, 0, 0);
+        if (moving == stack.stackSize) {
+            containerSync.click(mc, window, target.slotNumber, 0, 0);
+            return moving;
+        }
+        // A right-click places exactly one item; the rest goes back where it came from.
+        for (int i = 0; i < moving; i++) containerSync.click(mc, window, target.slotNumber, 1, 0);
+        containerSync.click(mc, window, source.slotNumber, 0, 0);
+        return moving;
+    }
+
+    /**
+     * Runs one GregTech step on a single-block machine. Every basic machine shares one inventory layout, so one
+     * executor serves them all: it sets the programmed circuit, gives each ingredient its own input slot and tops it up
+     * as the machine consumes it, collects every output, and takes back what stays in the machine (molds, leftovers)
+     * when the step is done.
+     */
+    private boolean runMachineStep(Minecraft mc, EntityClientPlayerMP player, ClientTask task, CraftPlan.Step step) {
+        RecipeDefinition recipe = step.getRecipe();
+        MachineRecipe machine = recipe.getMachine();
+        Map<Integer, Slot> slots = machineSlots(player);
+        TileEntity tile = task.machine == null ? null
+            : mc.theWorld.getTileEntity(task.machine.x, task.machine.y, task.machine.z);
+        if (tile == null || slots.isEmpty()) {
+            if (task.machine == null || tile == null) {
+                task.machine = chooseMachine(
+                    player,
+                    machine,
+                    machine.getFluidAmount() * step.getCrafts(),
+                    task.unusableMachines,
+                    canDrain(player, task));
+                task.phaseWaitTicks = 0;
+                task.machineOpenTicks = 0;
+                task.collectAttempts = 0;
+                if (task.machine == null && task.refusedMachines > 0) {
+                    // Machines that take the inputs but will not run them point at the recipe: try another route.
+                    String why = "No " + machine.getRecipeMap()
+                        + " machine would run "
+                        + recipe.getOutput()
+                        + " (no power or steam, or the server's recipe differs)";
+                    task.unusableMachines.clear();
+                    task.autoOutputMachines = 0;
+                    task.refusedMachines = 0;
+                    return rejectRecipeAndReplan(mc, player, task, recipe, why);
+                }
+                if (task.machine == null && task.unusableMachines.isEmpty()) return failCraft(
+                    player,
+                    task,
+                    "No reachable " + machine.getRecipeMap()
+                        + " machine accepting "
+                        + machine.getEuPerTick()
+                        + " EU/t was found");
+                // The plan leaves out machines found unusable, so it takes another route if there is one.
+                if (task.machine == null) return replanCraft(
+                    mc,
+                    player,
+                    task,
+                    "Every reachable " + machine.getRecipeMap()
+                        + " machine"
+                        + (task.autoOutputMachines == task.unusableMachines.size() ? " outputs items automatically"
+                            : " is busy, outputs items automatically, or did not run (usually no power or steam)")
+                        + "; planning a route without them");
+            }
+            if (player.openContainer != player.inventoryContainer) player.closeScreen();
+            holdHarmlessItem(player);
+            return openStation(mc, player, task, task.machine, "machine");
+        }
+        if (!containerSync.isSettled()) return awaitServer(player, task);
+        GregTechMachines.Layout layout = GregTechMachines.layout(tile);
+        if (layout == null) return failCraft(player, task, "The block at " + task.machine + " is not a basic machine");
+        if (task.executionStage == CraftExecutionStage.PREPARE_STATION) {
+            List<IngredientRequirement> ingredients = recipe.getCombinedIngredients();
+            if (ingredients.size() > layout.inputCount) return failCraft(
+                player,
+                task,
+                recipe.getId() + " needs " + ingredients.size() + " input slots; the machine has " + layout.inputCount);
+            // The GUI syncs the machine's settings over its first ticks.
+            if (task.machineOpenTicks++ < MACHINE_SYNC_TICKS) return true;
+            // A running machine or someone else's inputs mean the machine is in use, and one that pushes its output
+            // into pipes would lose the result: try the next one.
+            boolean autoOutput = GregTechMachines.outputsAutomatically(tile);
+            if (autoOutput || GregTechMachines.isActive(tile)
+                || firstStack(slots, layout.firstInput, layout.inputCount) != null) {
+                if (autoOutput) task.autoOutputMachines++;
+                task.unusableMachines.add(task.machine);
+                task.machine = null;
+                closeMachine(mc, player);
+                return true;
+            }
+            TankReading tanks = rememberTank(task.machine, player.openContainer);
+            if (tankRank(tanks, true, machine, 0, false) < 0) {
+                Boolean draining = drainBlockingTank(mc, player, task, slots, layout, tanks, machine);
+                if (draining != null) return draining.booleanValue();
+                // No tanks, or another fluid in one that cannot be drained: this machine cannot run the recipe.
+                task.unusableMachines.add(task.machine);
+                task.machine = null;
+                closeMachine(mc, player);
+                return true;
+            }
+            // Earlier output would count as this craft's, and a different item there blocks the recipe: take it first.
+            Slot leftover = firstStack(slots, layout.firstOutput, layout.outputCount);
+            if (leftover != null) {
+                if (++task.collectAttempts > 3) return failCraft(
+                    player,
+                    task,
+                    "The inventory is full; cannot empty the output of the machine at " + task.machine);
+                containerSync.click(mc, player.openContainer.windowId, leftover.slotNumber, 0, 1);
+                return true;
+            }
+            task.machineInputs = new LinkedHashMap<IngredientRequirement, Integer>();
+            for (IngredientRequirement ingredient : ingredients) task.machineInputs.put(
+                ingredient,
+                Integer.valueOf(ingredient.getCount() * (ingredient.isConsumed() ? step.getCrafts() : 1)));
+            task.outputCountBefore = heldCount(player, recipe.getOutput());
+            task.rejectionsBefore = containerSync.getRejections();
+            task.collectAttempts = 0;
+            task.machineProgress = -1L;
+            task.machineStallTicks = 0;
+            task.machineStarted = false;
+            task.phaseWaitTicks = 0;
+            if (machine.getCircuit() != MachineRecipe.NO_CIRCUIT) {
+                if (!GregTechMachines.setCircuit(tile, machine.getCircuit()))
+                    return failCraft(player, task, "Could not set the machine's programmed circuit");
+            } else if (circuitIn(tile, slots, layout) != null) {
+                // Someone's leftover circuit could select a different recipe for the same inputs.
+                GregTechMachines.clearCircuit(player.openContainer, layout.circuitSlot);
+            }
+            task.executionStage = machine.getFluidInput() == null ? CraftExecutionStage.CONFIGURE_MACHINE
+                : CraftExecutionStage.FILL_TANK;
+            task.pourPending = false;
+            task.pourFailures = 0;
+            task.fluidWaitTicks = 0;
+            updateAction(
+                task,
+                "processing",
+                "Running " + step.getCrafts() + " x " + recipe.getOutput() + " in the machine at " + task.machine);
+        }
+        if (task.executionStage == CraftExecutionStage.FILL_TANK)
+            return fillMachineTank(mc, player, task, step, slots, layout);
+        if (task.executionStage == CraftExecutionStage.CONFIGURE_MACHINE) {
+            // Loading before the circuit is set could start a different recipe on the same inputs.
+            ItemStack circuit = circuitIn(tile, slots, layout);
+            boolean configured = machine.getCircuit() == MachineRecipe.NO_CIRCUIT ? circuit == null
+                : circuit != null && circuit.getItemDamage() == machine.getCircuit();
+            if (!configured && task.phaseWaitTicks++ < MACHINE_CIRCUIT_WAIT_TICKS) return true;
+            task.executionStage = CraftExecutionStage.PROCESSING;
+        }
+        if (containerSync.getRejections() > task.rejectionsBefore)
+            return failMachine(mc, player, task, slots, layout, "The server rejected a transfer into the machine");
+        int expected = step.getCrafts() * recipe.getOutputCount();
+        final FluidContainer into = recipe.getOutputContainer();
+        if (into != null || player.inventory.getItemStack() != null) {
+            // A fluid output is drawn into empty containers as it appears; anything else held is put down first, since
+            // loading and collecting go through the cursor.
+            int filled = heldCount(player, recipe.getOutput()) - task.outputCountBefore;
+            int wanted = 0;
+            GregTechMachines.FluidSlot outputTank = null;
+            if (into != null) {
+                outputTank = GregTechMachines.fluidOutput(player.openContainer);
+                if (outputTank == null)
+                    return failMachine(mc, player, task, slots, layout, "The machine's output tank is not shown");
+                FluidStack stored = outputTank.getContent();
+                wanted = stored == null || !into.getFluid()
+                    .equals(
+                        stored.getFluid()
+                            .getName()) ? 0 : Math.min(expected - filled, stored.amount / into.getCapacity());
+            }
+            Boolean drawing = moveFluid(
+                mc,
+                player,
+                task,
+                slots,
+                layout,
+                outputTank,
+                into == null ? NO_CONTAINERS : new FluidContainers() {
+
+                    @Override
+                    public int millibuckets(ItemStack stack) {
+                        return into.getEmpty()
+                            .matches(craftingKey(stack)) ? into.getCapacity() : 0;
+                    }
+                },
+                filled,
+                wanted,
+                "The machine at " + task.machine + " did not fill the held " + (into == null ? "" : into.getEmpty()),
+                into == null ? null
+                    : "No empty " + into.getEmpty() + " is in the inventory to draw the " + into.getFluid() + " into");
+            if (drawing != null) return drawing.booleanValue();
+        }
+        int window = player.openContainer.windowId;
+        Slot output = firstStack(slots, layout.firstOutput, layout.outputCount);
+        if (output != null) {
+            // Collect as outputs appear, so a full output slot never pauses the machine. A machine making several
+            // crafts fills it again and again; only answered clicks that took nothing mean there is no room.
+            if (!containerSync.isSettled()) return true;
+            int have = heldCount(player, craftingKey(output.getStack()));
+            if (have > task.collectedCount) task.collectAttempts = 0;
+            task.collectedCount = have;
+            if (++task.collectAttempts > 3)
+                return failMachine(mc, player, task, slots, layout, "The inventory is full; cannot take the output");
+            containerSync.click(mc, window, output.slotNumber, 0, 1);
+            return true;
+        }
+        // Every ingredient goes in during the same tick: the machine checks its recipes whenever its inventory
+        // changes, and a partial load can match another recipe of the same machine.
+        int inputSlot = layout.firstInput;
+        boolean loaded = true;
+        boolean movedAny = false;
+        for (Map.Entry<IngredientRequirement, Integer> entry : task.machineInputs.entrySet()) {
+            Slot target = slots.get(Integer.valueOf(inputSlot++));
+            int remaining = entry.getValue()
+                .intValue();
+            if (remaining <= 0) continue;
+            loaded = false;
+            if (target == null) return failCraft(player, task, "The machine GUI does not show input slot " + inputSlot);
+            List<StackKey> keys = entry.getKey()
+                .getAlternatives();
+            int moved = loadSlot(mc, player, target, keys, remaining);
+            if (moved < 0) return failMachine(
+                mc,
+                player,
+                task,
+                slots,
+                layout,
+                "Planned machine input is not in the inventory: " + keys.get(0));
+            if (moved > 0) {
+                entry.setValue(Integer.valueOf(remaining - moved));
+                task.collectAttempts = 0;
+                movedAny = true;
+            }
+        }
+        if (movedAny) return true;
+        int produced = heldCount(player, recipe.getOutput()) - task.outputCountBefore;
+        boolean active = GregTechMachines.isActive(tile);
+        if (loaded && produced >= expected && !active) {
+            Slot leftover = firstStack(slots, layout.firstInput, layout.inputCount);
+            if (leftover != null) {
+                if (++task.collectAttempts > 3) return failCraft(
+                    player,
+                    task,
+                    "The inventory is full; cannot take back " + craftingKey(leftover.getStack()));
+                containerSync.click(mc, window, leftover.slotNumber, 0, 1);
+                return true;
+            }
+            rememberTank(task.machine, player.openContainer);
+            player.closeScreen();
+            return completeStationStep(task);
+        }
+        int inputs = 0;
+        for (int i = 0; i < layout.inputCount; i++) {
+            Slot slot = slots.get(Integer.valueOf(layout.firstInput + i));
+            if (slot != null && slot.getStack() != null) inputs += slot.getStack().stackSize;
+        }
+        if (active || produced > 0) task.machineStarted = true;
+        long progress = inputs * 1000003L + produced * 2L + (active ? 1L : 0L);
+        if (progress != task.machineProgress) {
+            task.machineProgress = progress;
+            task.machineStallTicks = 0;
+            return true;
+        }
+        ++task.machineStallTicks;
+        if (!active && produced == 0 && task.machineStallTicks > MACHINE_START_TICKS) {
+            // The client cannot see a machine's power or steam, but a machine that never starts, or stops without
+            // making anything, tells the same: use another.
+            takeBackInputs(mc, player, slots, layout);
+            player.closeScreen();
+            task.unusableMachines.add(task.machine);
+            task.refusedMachines++;
+            updateAction(
+                task,
+                "processing",
+                "The machine at " + task.machine
+                    + (task.machineStarted ? " stopped without making anything" : " did not start")
+                    + "; trying another one");
+            task.machine = null;
+            task.executionStage = CraftExecutionStage.PREPARE_STATION;
+            task.phaseWaitTicks = 0;
+            return true;
+        }
+        if (task.machineStallTicks <= 2 * machine.getDurationTicks() + MACHINE_STALL_TICKS) return true;
+        String reason = active ? "has been running one craft for too long"
+            : GregTechMachines.isStuttering(tile) ? "lacks power or steam"
+                : "stopped after " + produced + " of " + expected + " " + recipe.getOutput();
+        return failMachine(mc, player, task, slots, layout, "The machine at " + task.machine + " " + reason);
+    }
+
+    /** Moves on from a machine or fluid-source step whose output is all made. */
+    private boolean completeStationStep(ClientTask task) {
+        task.machine = null;
+        task.unusableMachines.clear();
+        task.refusedMachines = 0;
+        task.craftStepIndex++;
+        task.craftRepeatIndex = 0;
+        task.executionStage = CraftExecutionStage.PREPARE_STATION;
+        task.phaseWaitTicks = 0;
         updateAction(
             task,
-            "opening_crafting_table",
-            "Opening crafting table at " + task.craftingTable.x
-                + ","
-                + task.craftingTable.y
-                + ","
-                + task.craftingTable.z);
-        if (moveToInteraction(mc, player, task.craftingTable, 2.5D)) {
-            if (interactionMovementTimedOut(task, player))
-                failCraft(player, task, "Navigation timed out while approaching the nearby crafting table");
-            return false;
+            "crafting",
+            "Completed recipe step " + task.craftStepIndex
+                + " of "
+                + task.craftPlan.getSteps()
+                    .size());
+        return true;
+    }
+
+    /** Puts down what the cursor holds, so closing does not drop it, then closes the GUI. */
+    private void closeMachine(Minecraft mc, EntityClientPlayerMP player) {
+        ItemStack held = player.inventory.getItemStack();
+        Slot free = held == null ? null : cursorDestination(player, held);
+        if (free != null) containerSync.click(mc, player.openContainer.windowId, free.slotNumber, 0, 0);
+        player.closeScreen();
+    }
+
+    /** The machine's programmed circuit, from the GUI slot when it shows one, else from the machine's inventory. */
+    private static ItemStack circuitIn(TileEntity tile, Map<Integer, Slot> slots, GregTechMachines.Layout layout) {
+        Slot slot = slots.get(Integer.valueOf(layout.circuitSlot));
+        return slot == null ? GregTechMachines.stackInSlot(tile, layout.circuitSlot) : slot.getStack();
+    }
+
+    /** Takes back what is left in the machine's inputs, so a failed step strands nothing, then fails the craft. */
+    private boolean failMachine(Minecraft mc, EntityClientPlayerMP player, ClientTask task, Map<Integer, Slot> slots,
+        GregTechMachines.Layout layout, String message) {
+        takeBackInputs(mc, player, slots, layout);
+        player.closeScreen();
+        return failCraft(player, task, message);
+    }
+
+    private void takeBackInputs(Minecraft mc, EntityClientPlayerMP player, Map<Integer, Slot> slots,
+        GregTechMachines.Layout layout) {
+        // Closing the GUI with something held drops it on the ground.
+        ItemStack held = player.inventory.getItemStack();
+        Slot free = held == null ? null : cursorDestination(player, held);
+        if (free != null) containerSync.click(mc, player.openContainer.windowId, free.slotNumber, 0, 0);
+        if (layout == null) return;
+        for (int i = 0; i < layout.inputCount; i++) {
+            Slot slot = slots.get(Integer.valueOf(layout.firstInput + i));
+            if (slot != null && slot.getStack() != null)
+                containerSync.click(mc, player.openContainer.windowId, slot.slotNumber, 0, 1);
         }
-        resetInteractionMovement(task);
-        if (!isAtInteractionPosition(mc.theWorld, player, task.craftingTable, 2.5D)) {
-            failCraft(player, task, "No navigable path to nearby crafting table");
-            return false;
+    }
+
+    /** The open GUI's machine slots by machine inventory index; empty when no GregTech machine GUI is open. */
+    private static Map<Integer, Slot> machineSlots(EntityClientPlayerMP player) {
+        Map<Integer, Slot> slots = new HashMap<Integer, Slot>();
+        if (player.openContainer == null || player.openContainer == player.inventoryContainer) return slots;
+        for (Object object : player.openContainer.inventorySlots) {
+            Slot slot = (Slot) object;
+            int index = GregTechMachines.machineIndex(slot);
+            if (index >= 0 && !slots.containsKey(Integer.valueOf(index))) slots.put(Integer.valueOf(index), slot);
         }
-        if (task.phaseWaitTicks % 20 == 0)
-            useOrPlace(mc, player, task.craftingTable.x, task.craftingTable.y, task.craftingTable.z, 1);
-        task.phaseWaitTicks++;
-        if (task.phaseWaitTicks > 80) {
-            failCraft(player, task, "Could not open nearby crafting table");
-            return false;
+        return slots;
+    }
+
+    private static Slot firstStack(Map<Integer, Slot> slots, int first, int count) {
+        for (int i = first; i < first + count; i++) {
+            Slot slot = slots.get(Integer.valueOf(i));
+            if (slot != null && slot.getStack() != null) return slot;
         }
+        return null;
+    }
+
+    /** Reads the open machine GUI's tanks and remembers them for choosing machines later. */
+    private TankReading rememberTank(BlockPos machine, Container container) {
+        return rememberTank(machine, GregTechMachines.fluidSlots(container));
+    }
+
+    private TankReading rememberTank(BlockPos machine, GregTechMachines.FluidSlot[] tanks) {
+        GregTechMachines.FluidSlot input = tanks[0];
+        GregTechMachines.FluidSlot output = tanks[1];
+        TankReading reading = new TankReading(
+            input != null,
+            output != null,
+            input == null ? null : input.getContent(),
+            output == null ? null : output.getContent());
+        if (machine != null) machineTanks.put(machine, reading);
+        return reading;
+    }
+
+    /** The fluid a missing item stands for: the fluid itself, or a container filled with it. */
+    private String missingFluid(StackKey missing) {
+        if (missing == null) return null;
+        String fluid = Fluids.fluidOf(missing);
+        if (fluid != null) return fluid;
+        for (RecipeDefinition recipe : recipeIndex.getCatalog()
+            .find(missing)) if (recipe.getStation() == RecipeStation.FLUID_SOURCE) return recipe.getStationId();
+        return null;
+    }
+
+    /**
+     * Storage tanks, and electric machines whose recipes take the fluid (none when it is null), whose tanks the bot has
+     * not read, nearest first.
+     */
+    private List<BlockPos> unreadTanks(EntityClientPlayerMP player, String fluid) {
+        Set<String> maps = fluid == null ? Collections.<String>emptySet() : recipeIndex.mapsUsingFluid(fluid);
+        List<BlockPos> unread = new ArrayList<BlockPos>();
+        for (BlockPos at : storageTanks) if (!machineTanks.containsKey(at)) unread.add(at);
+        if (!maps.isEmpty()) for (GregTechMachines.Machine machine : machines) {
+            BlockPos at = new BlockPos(machine.x, machine.y, machine.z);
+            if (!machine.operable || !machine.electric || machineTanks.containsKey(at)) continue;
+            for (String map : machine.recipeMaps) if (maps.contains(map)) {
+                unread.add(at);
+                break;
+            }
+        }
+        final EntityClientPlayerMP from = player;
+        Collections.sort(unread, new Comparator<BlockPos>() {
+
+            @Override
+            public int compare(BlockPos left, BlockPos right) {
+                return Double.compare(distSq(from, left), distSq(from, right));
+            }
+        });
+        return unread.size() > MAX_TANK_SURVEY ? new ArrayList<BlockPos>(unread.subList(0, MAX_TANK_SURVEY)) : unread;
+    }
+
+    /** Opens each queued machine just long enough for its GUI to show the tank, then plans again. */
+    private boolean surveyTanks(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        if (task.machine == null) {
+            if (player.openContainer != player.inventoryContainer) player.closeScreen();
+            task.machine = task.tankSurveyQueue.poll();
+            task.phaseWaitTicks = 0;
+            task.machineOpenTicks = 0;
+            if (task.machine == null) {
+                task.craftPhase = CraftPhase.PLANNING;
+                updateAction(task, "planning", "Tank survey finished; rebuilding the dependency plan");
+            }
+            return true;
+        }
+        BlockPos at = task.machine;
+        if (machineSlots(player).isEmpty()) {
+            PlayerNavigator.Step approach = approachBlock(mc, player, at.x, at.y, at.z);
+            if (approach == PlayerNavigator.Step.MOVING) return true;
+            if (approach == PlayerNavigator.Step.FAILED || ++task.phaseWaitTicks > MAX_OPEN_WAIT_TICKS) {
+                task.machine = null;
+                return true;
+            }
+            if (task.phaseWaitTicks % 40 == 1) {
+                holdHarmlessItem(player);
+                useOrPlace(mc, player, at.x, at.y, at.z, openSide(mc, at));
+            }
+            return true;
+        }
+        if (task.machineOpenTicks++ < MACHINE_SYNC_TICKS) return true;
+        rememberTank(at, player.openContainer);
+        player.closeScreen();
+        task.machine = null;
+        return true;
+    }
+
+    /**
+     * Pours the step's fluid in before any item goes in: a pour does not make the machine look for a recipe, so the
+     * items loaded afterwards start the planned one. No more containers go in than the step needs; what the tank
+     * already holds of the fluid counts.
+     */
+    private boolean fillMachineTank(Minecraft mc, EntityClientPlayerMP player, ClientTask task, CraftPlan.Step step,
+        Map<Integer, Slot> slots, GregTechMachines.Layout layout) {
+        MachineRecipe machine = step.getRecipe()
+            .getMachine();
+        GregTechMachines.FluidSlot[] tanks = GregTechMachines.fluidSlots(player.openContainer);
+        GregTechMachines.FluidSlot tank = tanks[0];
+        if (tank == null) return failMachine(mc, player, task, slots, layout, "The machine's fluid tank is not shown");
+        final String fluid = machine.getFluidInput();
+        int needed = machine.getFluidAmount() * step.getCrafts();
+        TankReading reading = rememberTank(task.machine, tanks);
+        int have = fluid.equals(reading.fluid) ? reading.amount : 0;
+        FluidContainers filled = new FluidContainers() {
+
+            @Override
+            public int millibuckets(ItemStack stack) {
+                FluidStack contained = containedFluid(stack);
+                return contained != null && fluid.equals(
+                    contained.getFluid()
+                        .getName()) ? contained.amount : 0;
+            }
+        };
+        ItemStack held = player.inventory.getItemStack();
+        int each = held == null ? 0 : filled.millibuckets(held);
+        int wanted = have >= needed ? 0 : each == 0 ? 1 : (needed - have + each - 1) / each;
+        Boolean pouring = moveFluid(
+            mc,
+            player,
+            task,
+            slots,
+            layout,
+            tank,
+            filled,
+            have,
+            wanted,
+            "The machine at " + task.machine + " did not take the " + fluid + "; its tank may be full",
+            null);
+        if (pouring != null) return pouring.booleanValue();
+        // Fluid poured into a machine that then would not run, or a container's remainder left in another machine's
+        // tank, leaves less than planned: plan again from the tanks as they are now.
+        if (have < needed) return replanCraft(
+            mc,
+            player,
+            task,
+            "The machine's tank holds " + have
+                + " of the "
+                + needed
+                + " mB of "
+                + fluid
+                + " needed and no container of it is left");
+        task.executionStage = CraftExecutionStage.CONFIGURE_MACHINE;
+        task.phaseWaitTicks = 0;
+        task.pourFailures = 0;
+        return true;
+    }
+
+    /** Which inventory items a fluid move uses, and how much fluid each one moves. */
+    private interface FluidContainers {
+
+        /** Millibuckets one of the stack's items moves, or 0 when it is not one of the containers. */
+        int millibuckets(ItemStack stack);
+    }
+
+    private static final FluidContainers NO_CONTAINERS = new FluidContainers() {
+
+        @Override
+        public int millibuckets(ItemStack stack) {
+            return 0;
+        }
+    };
+
+    /**
+     * One move of fluid between the open machine's tank and containers in the inventory, a few ticks apart so the GUI
+     * shows each result: picks up a stack of the containers, clicks the tank with it (the whole stack when all of it is
+     * wanted, else one container), and puts down what is held once no more moves are wanted. The tank fills or empties
+     * only whole containers; a container that does not replace the held stack goes into the inventory, where picking up
+     * the whole stack made room.
+     *
+     * @param level   a measure that rises with every move, to tell a move that did nothing
+     * @param wanted  how many more containers to move
+     * @param stuck   the failure when moves keep doing nothing, or null to return null then (with something possibly
+     *                held: close with {@link #closeMachine})
+     * @param missing the failure when no container is at hand, or null to return null then
+     * @return null once nothing is wanted (or, without a missing message, nothing can be moved) and nothing is held,
+     *         else whether the craft goes on
+     */
+    private Boolean moveFluid(Minecraft mc, EntityClientPlayerMP player, ClientTask task, Map<Integer, Slot> slots,
+        GregTechMachines.Layout layout, GregTechMachines.FluidSlot tank, FluidContainers containers, int level,
+        int wanted, String stuck, String missing) {
+        if (task.pourPending) {
+            if (level <= task.levelBefore && task.fluidWaitTicks-- > 0) return Boolean.TRUE;
+            task.pourPending = false;
+            if (level > task.levelBefore) task.pourFailures = 0;
+            else if (++task.pourFailures > MAX_POUR_FAILURES)
+                return stuck == null ? null : Boolean.valueOf(failMachine(mc, player, task, slots, layout, stuck));
+        }
+        if (!containerSync.isSettled()) return Boolean.valueOf(awaitServer(player, task));
+        int window = player.openContainer.windowId;
+        ItemStack held = player.inventory.getItemStack();
+        if (wanted <= 0 || held != null && containers.millibuckets(held) == 0) {
+            if (held == null) return null;
+            Slot free = cursorDestination(player, held);
+            if (free == null) return Boolean.valueOf(
+                failMachine(
+                    mc,
+                    player,
+                    task,
+                    slots,
+                    layout,
+                    "The inventory is full; cannot put down the held " + craftingKey(held).canonical()));
+            containerSync.click(mc, window, free.slotNumber, 0, 0);
+            return Boolean.TRUE;
+        }
+        if (held == null) {
+            Slot source = null;
+            for (Object object : player.openContainer.inventorySlots) {
+                Slot slot = (Slot) object;
+                if (GregTechMachines.isPlayerSlot(slot, player.inventory) && slot.getStack() != null
+                    && containers.millibuckets(slot.getStack()) > 0) {
+                    source = slot;
+                    break;
+                }
+            }
+            if (source == null)
+                return missing == null ? null : Boolean.valueOf(failMachine(mc, player, task, slots, layout, missing));
+            containerSync.click(mc, window, source.slotNumber, 0, 0);
+            return Boolean.TRUE;
+        }
+        task.levelBefore = level;
+        task.pourPending = true;
+        task.fluidWaitTicks = FLUID_WAIT_TICKS;
+        if (!tank.click(held.stackSize <= wanted ? 0 : 1))
+            return Boolean.valueOf(failMachine(mc, player, task, slots, layout, "Could not click the machine's tank"));
+        return Boolean.TRUE;
+    }
+
+    /** The fluid a container holds: a registered one (cell, bucket), or one holding any amount (universal cell). */
+    private static FluidStack containedFluid(ItemStack stack) {
+        if (stack == null) return null;
+        FluidStack fluid = FluidContainerRegistry.getFluidForFilledItem(stack);
+        if (fluid == null && stack.getItem() instanceof IFluidContainerItem)
+            fluid = ((IFluidContainerItem) stack.getItem()).getFluid(stack);
+        return fluid == null || fluid.getFluid() == null || fluid.amount < 1 ? null : fluid;
+    }
+
+    /**
+     * Fills the step's empty containers from a tank or sink holding the fluid: walks to the nearest one, holds the
+     * containers, and right-clicks it once per container, as a player would. A source that stops filling is skipped.
+     */
+    private boolean runFluidSourceStep(Minecraft mc, EntityClientPlayerMP player, ClientTask task,
+        CraftPlan.Step step) {
+        RecipeDefinition recipe = step.getRecipe();
+        String fluid = recipe.getStationId();
+        StackKey empty = recipe.getSlots()
+            .get(0)
+            .getAlternatives()
+            .get(0);
+        int expected = step.getCrafts() * recipe.getOutputCount();
+        if (task.executionStage == CraftExecutionStage.PREPARE_STATION) {
+            if (player.openContainer != player.inventoryContainer) player.closeScreen();
+            if (task.machine == null) task.outputCountBefore = heldCount(player, recipe.getOutput());
+            task.machine = nearestFluidSource(player, fluid, task.unusableMachines);
+            if (task.machine == null) return failCraft(
+                player,
+                task,
+                (task.unusableMachines.isEmpty() ? "No reachable tank or sink holds "
+                    : "No reachable tank or sink filled ") + empty + " with " + fluid);
+            task.pourPending = false;
+            task.pourFailures = 0;
+            task.fluidWaitTicks = 0;
+            task.phaseWaitTicks = 0;
+            task.machineOpenTicks = 0;
+            task.executionStage = CraftExecutionStage.PROCESSING;
+            updateAction(
+                task,
+                "processing",
+                "Filling " + expected + " x " + empty + " with " + fluid + " at " + task.machine);
+            return true;
+        }
+        BlockPos at = task.machine;
+        int filled = heldCount(player, recipe.getOutput()) - task.outputCountBefore;
+        if (storageTanks.contains(at))
+            return fillFromStorageTank(mc, player, task, at, fluid, empty, expected - filled);
+        if (task.pourPending) {
+            if (filled <= task.levelBefore && task.fluidWaitTicks-- > 0) return true;
+            task.pourPending = false;
+            if (filled > task.levelBefore) task.pourFailures = 0;
+            // Empty, refusing the container, or out of reach: try another source.
+            else if (++task.pourFailures > MAX_POUR_FAILURES) return skipFluidSource(mc, player, task, at);
+        }
+        if (filled >= expected) return completeStationStep(task);
+        PlayerNavigator.Step approach = approachBlock(mc, player, at.x, at.y, at.z);
+        if (approach == PlayerNavigator.Step.MOVING) return true;
+        if (approach == PlayerNavigator.Step.FAILED) return skipFluidSource(mc, player, task, at);
+        if (!containerSync.isSettled()) return awaitServer(player, task);
+        ItemStack held = player.inventory.getCurrentItem();
+        if (held == null || !empty.matches(craftingKey(held))) {
+            int slot = -1;
+            for (int i = 0; i < player.inventory.mainInventory.length && slot < 0; i++) {
+                ItemStack stack = player.inventory.mainInventory[i];
+                if (stack != null && empty.matches(craftingKey(stack))) slot = i;
+            }
+            if (slot < 0)
+                return failCraft(player, task, "No empty " + empty + " is in the inventory to fill with " + fluid);
+            if (slot < 9) player.inventory.currentItem = slot;
+            else containerSync.click(mc, player.inventoryContainer.windowId, slot, player.inventory.currentItem, 2);
+            return true;
+        }
+        task.levelBefore = filled;
+        task.pourPending = true;
+        task.fluidWaitTicks = FLUID_WAIT_TICKS;
+        useOrPlace(mc, player, at.x, at.y, at.z, 1);
+        return true;
+    }
+
+    /**
+     * Opens a GregTech storage tank's GUI and draws the fluid into the step's empty containers through its fluid slot,
+     * as a player clicking it with empty cells does. A tank that runs dry or will not give more is skipped.
+     */
+    private boolean fillFromStorageTank(Minecraft mc, EntityClientPlayerMP player, ClientTask task, BlockPos at,
+        String fluid, final StackKey empty, int remaining) {
+        if (machineSlots(player).isEmpty()) {
+            PlayerNavigator.Step approach = approachBlock(mc, player, at.x, at.y, at.z);
+            if (approach == PlayerNavigator.Step.MOVING) return true;
+            int side = openSide(mc, at);
+            if (approach == PlayerNavigator.Step.FAILED || side < 0 || ++task.phaseWaitTicks > MAX_OPEN_WAIT_TICKS)
+                return skipFluidSource(mc, player, task, at);
+            if (task.phaseWaitTicks % 40 == 1) {
+                holdHarmlessItem(player);
+                useOrPlace(mc, player, at.x, at.y, at.z, side);
+            }
+            return true;
+        }
+        if (task.machineOpenTicks++ < MACHINE_SYNC_TICKS) return true;
+        GregTechMachines.FluidSlot[] tanks = GregTechMachines.fluidSlots(player.openContainer);
+        rememberTank(at, tanks);
+        final FluidStack stored = tanks[0] == null ? null : tanks[0].getContent();
+        FluidContainers empties = new FluidContainers() {
+
+            @Override
+            public int millibuckets(ItemStack stack) {
+                return stored == null || !empty.matches(craftingKey(stack)) ? 0
+                    : Math.max(0, FluidContainerRegistry.getContainerCapacity(stored, stack));
+            }
+        };
+        int wanted = 0;
+        if (stored != null && fluid.equals(
+            stored.getFluid()
+                .getName())) {
+            int each = 0;
+            for (int i = -1; i < player.inventory.mainInventory.length && each == 0; i++) {
+                ItemStack stack = i < 0 ? player.inventory.getItemStack() : player.inventory.mainInventory[i];
+                if (stack != null) each = empties.millibuckets(stack);
+            }
+            if (each > 0) wanted = Math.min(remaining, stored.amount / each);
+        }
+        int filledNow = expectedFilled(player, task);
+        Boolean drawing = moveFluid(
+            mc,
+            player,
+            task,
+            Collections.<Integer, Slot>emptyMap(),
+            null,
+            tanks[0],
+            empties,
+            filledNow,
+            wanted,
+            null,
+            null);
+        if (drawing != null) return drawing.booleanValue();
+        closeMachine(mc, player);
+        task.machineOpenTicks = 0;
+        task.phaseWaitTicks = 0;
+        if (remaining <= 0) return completeStationStep(task);
+        return skipFluidSource(mc, player, task, at);
+    }
+
+    /** How many of the current fill step's filled containers have been made. */
+    private int expectedFilled(EntityClientPlayerMP player, ClientTask task) {
+        return heldCount(
+            player,
+            task.craftPlan.getSteps()
+                .get(task.craftStepIndex)
+                .getRecipe()
+                .getOutput())
+            - task.outputCountBefore;
+    }
+
+    /** Leaves a fluid source that did not fill what the step needs, and looks for another. */
+    private boolean skipFluidSource(Minecraft mc, EntityClientPlayerMP player, ClientTask task, BlockPos at) {
+        if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
+        task.unusableMachines.add(at);
+        task.executionStage = CraftExecutionStage.PREPARE_STATION;
+        return true;
+    }
+
+    /** The side to right-click a block on to open it: a GregTech block's uncovered side, else the top. */
+    private int openSide(Minecraft mc, BlockPos at) {
+        TileEntity tile = mc.theWorld.getTileEntity(at.x, at.y, at.z);
+        return GregTechMachines.isStorageTank(tile) || GregTechMachines.read(tile) != null
+            ? GregTechMachines.uncoveredSide(tile)
+            : 1;
+    }
+
+    /** How many of the item the inventory holds, counting what the cursor holds. */
+    private int heldCount(EntityClientPlayerMP player, StackKey key) {
+        ItemStack held = player.inventory.getItemStack();
+        return countCraftingKey(player, key) + (held != null && key.matches(craftingKey(held)) ? held.stackSize : 0);
+    }
+
+    /** An empty player slot in the open container for the held stack, else one it merges into, or null. */
+    private static Slot cursorDestination(EntityClientPlayerMP player, ItemStack cursor) {
+        Slot merge = null;
+        for (Object object : player.openContainer.inventorySlots) {
+            if (!(object instanceof Slot)) continue;
+            Slot slot = (Slot) object;
+            if (!GregTechMachines.isPlayerSlot(slot, player.inventory)
+                || slot.getSlotIndex() >= player.inventory.mainInventory.length) continue;
+            ItemStack stack = slot.getStack();
+            if (stack == null) return slot;
+            if (merge == null && stack.isItemEqual(cursor)
+                && ItemStack.areItemStackTagsEqual(stack, cursor)
+                && stack.stackSize < stack.getMaxStackSize()) merge = slot;
+        }
+        return merge;
+    }
+
+    private BlockPos chooseMachine(EntityClientPlayerMP player, MachineRecipe recipe, int fluidNeeded,
+        Set<BlockPos> excluded, boolean canDrain) {
+        GregTechMachines.Machine best = null;
+        int bestTank = 0;
+        for (GregTechMachines.Machine machine : machines) {
+            if (!machine.operable || machine.voltage < recipe.getEuPerTick()
+                || !machine.recipeMaps.contains(recipe.getRecipeMap())) continue;
+            if (excluded.contains(new BlockPos(machine.x, machine.y, machine.z))) continue;
+            int tank = tankRank(
+                machineTanks.get(new BlockPos(machine.x, machine.y, machine.z)),
+                machine.electric,
+                recipe,
+                fluidNeeded,
+                canDrain);
+            if (tank < 0) continue;
+            if (best == null || betterMachine(player, machine, tank, best, bestTank)) {
+                best = machine;
+                bestTank = tank;
+            }
+        }
+        return best == null ? null : new BlockPos(best.x, best.y, best.z);
+    }
+
+    /**
+     * How well a machine's remembered tanks suit the recipe, lower first, or -1 when they cannot serve it: a fluid
+     * recipe wants all the fluid it needs already there, then some, then an empty tank, and an unread tank only when
+     * electric (steam machines have none); an item recipe avoids fluid that a variant of it could take. Another fluid
+     * in the input tank blocks a fluid recipe and in the output tank any fluid output; such a machine is the last
+     * choice, when the bot can drain it.
+     */
+    private static int tankRank(TankReading tank, boolean electric, MachineRecipe recipe, int fluidNeeded,
+        boolean canDrain) {
+        String in = recipe.getFluidInput();
+        String out = recipe.getFluidOutput();
+        if (in == null && out == null) return tank != null && tank.fluid != null ? 1 : 0;
+        if (tank == null) return electric ? 3 : -1;
+        if (in != null && !tank.hasTank || out != null && !tank.hasOutputTank) return -1;
+        if (blockedTank(tank, recipe) != 0) return canDrain ? 4 : -1;
+        if (in == null) return tank.fluid != null ? 1 : 0;
+        if (tank.fluid == null) return 2;
+        return tank.amount >= fluidNeeded ? 0 : 1;
+    }
+
+    /** 1 when another fluid in the input tank blocks the recipe, 2 when one in the output tank does, else 0. */
+    private static int blockedTank(TankReading tank, MachineRecipe recipe) {
+        String in = recipe.getFluidInput();
+        String out = recipe.getFluidOutput();
+        if (in != null && tank.fluid != null && !tank.fluid.equals(in)) return 1;
+        return out != null && tank.outFluid != null && !tank.outFluid.equals(out) ? 2 : 0;
+    }
+
+    /**
+     * Drains another fluid that blocks the recipe out of the open machine's tank, into empty containers the rest of the
+     * plan does not need. The fluid stays with the bot. Returns null when there is nothing it can drain with or the
+     * machine will not let the fluid go.
+     */
+    private Boolean drainBlockingTank(Minecraft mc, final EntityClientPlayerMP player, ClientTask task,
+        Map<Integer, Slot> slots, GregTechMachines.Layout layout, TankReading tanks, MachineRecipe machine) {
+        int blocked = blockedTank(tanks, machine);
+        if (blocked == 0) return null;
+        GregTechMachines.FluidSlot tank = blocked == 1 ? GregTechMachines.fluidInput(player.openContainer)
+            : GregTechMachines.fluidOutput(player.openContainer);
+        final FluidStack leftover = tank == null ? null : tank.getContent();
+        if (leftover == null) return null;
+        final Map<StackKey, Integer> reserved = plannedUse(task);
+        return moveFluid(mc, player, task, slots, layout, tank, new FluidContainers() {
+
+            @Override
+            public int millibuckets(ItemStack stack) {
+                return drainCapacity(player, stack, leftover, reserved);
+            }
+        }, -leftover.amount, 1, null, null);
+    }
+
+    /**
+     * Millibuckets of the leftover the item takes when it drains it, or 0 when it cannot: a universal cell what it
+     * accepts, a registered empty container only its whole capacity, and only one the rest of the plan does not need.
+     */
+    private int drainCapacity(EntityClientPlayerMP player, ItemStack stack, FluidStack leftover,
+        Map<StackKey, Integer> reserved) {
+        if (stack.getItem() instanceof IFluidContainerItem)
+            return ((IFluidContainerItem) stack.getItem()).fill(stack, leftover, false);
+        if (!FluidContainerRegistry.isEmptyContainer(stack)) return 0;
+        int capacity = FluidContainerRegistry.getContainerCapacity(leftover, stack);
+        if (capacity < 1 || capacity > leftover.amount) return 0;
+        // The held stack counts: it is the one being used.
+        return heldCount(player, craftingKey(stack)) > reservedCount(reserved, craftingKey(stack)) ? capacity : 0;
+    }
+
+    /** Whether the inventory holds a container the bot could drain a blocking fluid with. */
+    private boolean canDrain(EntityClientPlayerMP player, ClientTask task) {
+        Map<StackKey, Integer> reserved = null;
+        for (ItemStack stack : player.inventory.mainInventory) {
+            if (stack == null) continue;
+            if (stack.getItem() instanceof IFluidContainerItem) {
+                if (((IFluidContainerItem) stack.getItem()).getFluid(stack) == null) return true;
+                continue;
+            }
+            if (!FluidContainerRegistry.isEmptyContainer(stack)) continue;
+            if (reserved == null) reserved = plannedUse(task);
+            if (countCraftingKey(player, craftingKey(stack)) > reservedCount(reserved, craftingKey(stack))) return true;
+        }
+        return false;
+    }
+
+    /** What the plan's remaining steps, this one included, consume, by item. */
+    private static Map<StackKey, Integer> plannedUse(ClientTask task) {
+        Map<StackKey, Integer> use = new HashMap<StackKey, Integer>();
+        if (task.craftPlan == null) return use;
+        List<CraftPlan.Step> steps = task.craftPlan.getSteps();
+        for (int i = task.craftStepIndex; i < steps.size(); i++) {
+            CraftPlan.Step step = steps.get(i);
+            for (IngredientRequirement requirement : step.getRecipe()
+                .getRequirements()) {
+                if (!requirement.isConsumed()) continue;
+                for (StackKey key : requirement.getAlternatives()) {
+                    Integer had = use.get(key);
+                    use.put(
+                        key,
+                        Integer
+                            .valueOf((had == null ? 0 : had.intValue()) + requirement.getCount() * step.getCrafts()));
+                }
+            }
+        }
+        return use;
+    }
+
+    private static int reservedCount(Map<StackKey, Integer> reserved, StackKey key) {
+        int count = 0;
+        for (Map.Entry<StackKey, Integer> entry : reserved.entrySet()) if (entry.getKey()
+            .matches(key))
+            count += entry.getValue()
+                .intValue();
+        return count;
+    }
+
+    /** Idle before busy, a suitable tank, electric before steam, higher tier (faster) before lower, then nearer. */
+    private boolean betterMachine(EntityClientPlayerMP player, GregTechMachines.Machine a, int aTank,
+        GregTechMachines.Machine b, int bTank) {
+        if (a.active != b.active) return !a.active;
+        if (aTank != bTank) return aTank < bTank;
+        if (a.electric != b.electric) return a.electric;
+        if (a.voltage != b.voltage) return a.voltage > b.voltage;
+        return distSq(player, new BlockPos(a.x, a.y, a.z)) < distSq(player, new BlockPos(b.x, b.y, b.z));
+    }
+
+    /**
+     * Right-clicking a machine with a wrench, screwdriver, or other tool turns, configures, or dismantles it instead of
+     * opening it, so the bot holds nothing or a stackable item, which tools never are.
+     */
+    private void holdHarmlessItem(EntityClientPlayerMP player) {
+        ItemStack held = player.inventory.getCurrentItem();
+        if (held == null || held.isStackable()) return;
+        for (int i = 0; i < 9; i++) {
+            ItemStack stack = player.inventory.mainInventory[i];
+            if (stack == null || stack.isStackable()) {
+                player.inventory.currentItem = i;
+                return;
+            }
+        }
+    }
+
+    /** Prefers an idle furnace; a lit one is usually busy with someone else's smelting. */
+    private BlockPos nearestFurnace(EntityClientPlayerMP player) {
+        BlockPos idle = nearestBlock(player, "minecraft:furnace");
+        return idle != null ? idle : nearestBlock(player, "minecraft:lit_furnace");
+    }
+
+    private static boolean matchesAny(List<StackKey> keys, StackKey actual) {
+        for (StackKey key : keys) if (key.matches(actual)) return true;
         return false;
     }
 
@@ -1515,7 +3819,7 @@ public class ClientBotController {
         for (int i = 1; i <= size; i++) {
             Slot slot = (Slot) player.openContainer.inventorySlots.get(i);
             if (slot.getStack() == null) continue;
-            mc.playerController.windowClick(player.openContainer.windowId, slot.slotNumber, 0, 1, player);
+            containerSync.click(mc, player.openContainer.windowId, slot.slotNumber, 0, 1);
             return true;
         }
         return false;
@@ -1528,8 +3832,7 @@ public class ClientBotController {
         int size = player.openContainer instanceof ContainerPlayer ? 4 : 9;
         for (int i = 1; i <= size; i++) {
             Slot slot = (Slot) player.openContainer.inventorySlots.get(i);
-            if (slot.getStack() != null)
-                mc.playerController.windowClick(player.openContainer.windowId, slot.slotNumber, 0, 1, player);
+            if (slot.getStack() != null) containerSync.click(mc, player.openContainer.windowId, slot.slotNumber, 0, 1);
         }
     }
 
@@ -1546,10 +3849,10 @@ public class ClientBotController {
         Slot source = findPlayerInventorySlot(player, ingredient);
         if (source == null) return false;
         Slot target = (Slot) player.openContainer.inventorySlots.get(targetSlotNumber);
-        mc.playerController.windowClick(player.openContainer.windowId, source.slotNumber, 0, 0, player);
-        for (int i = 0; i < ingredient.getCount(); i++)
-            mc.playerController.windowClick(player.openContainer.windowId, target.slotNumber, 1, 0, player);
-        mc.playerController.windowClick(player.openContainer.windowId, source.slotNumber, 0, 0, player);
+        containerSync.click(mc, player.openContainer.windowId, source.slotNumber, 0, 0);
+        // Each crafting-grid slot consumes one item per craft.
+        containerSync.click(mc, player.openContainer.windowId, target.slotNumber, 1, 0);
+        containerSync.click(mc, player.openContainer.windowId, source.slotNumber, 0, 0);
         return true;
     }
 
@@ -1607,7 +3910,11 @@ public class ClientBotController {
 
     private boolean matchesQuery(ItemStack stack, String queryRaw) {
         String query = norm(queryRaw);
-        if (queryRaw != null && queryRaw.indexOf(':') >= 0) return norm(stackKey(stack)).equals(query);
+        if (queryRaw != null && queryRaw.indexOf(':') >= 0) {
+            StackKey wanted = StackKey.parse(queryRaw);
+            return norm(stackKey(stack)).equals(norm(wanted.getItemId()))
+                && (wanted.getDamage() == StackKey.WILDCARD_DAMAGE || wanted.getDamage() == stack.getItemDamage());
+        }
         return norm(stack.getDisplayName()).contains(query) || norm(stackKey(stack)).contains(query);
     }
 
@@ -1836,7 +4143,7 @@ public class ClientBotController {
         if (mc == null || mc.thePlayer == null) return;
         BlockPos p = new BlockPos(
             MathHelper.floor_double(mc.thePlayer.posX),
-            MathHelper.floor_double(mc.thePlayer.posY),
+            MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D),
             MathHelper.floor_double(mc.thePlayer.posZ));
         int emitted = 0;
         for (Map.Entry<String, List<BlockPos>> e : nearbyBlockIndex.entrySet()) {
@@ -1875,7 +4182,7 @@ public class ClientBotController {
         if (coldBlockIndex.isEmpty()) return 0;
         BlockPos p = new BlockPos(
             MathHelper.floor_double(mc.thePlayer.posX),
-            MathHelper.floor_double(mc.thePlayer.posY),
+            MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D),
             MathHelper.floor_double(mc.thePlayer.posZ));
         int emitted = 0;
         for (Map.Entry<String, List<BlockPos>> e : coldBlockIndex.entrySet()) {
@@ -1962,14 +4269,33 @@ public class ClientBotController {
     }
 
     private void tickChestCache(Minecraft mc) {
-        loadChestCacheIfNeeded();
+        String server = serverIdentity(mc);
+        if (!server.equals(storageServer)) {
+            storage.saveIfDirty();
+            storage = StorageMemory.load(
+                server.length() == 0 ? null : StorageMemory.fileFor(new File(CONFIG_DIR), server),
+                System.currentTimeMillis());
+            storageServer = server;
+            forgetMachines();
+            chestScanCooldown = 0;
+        }
+        if (mc.thePlayer != null && mc.thePlayer.dimension != tankDimension) {
+            tankDimension = mc.thePlayer.dimension;
+            forgetMachines();
+            chestScanCooldown = 0;
+        }
         chestScanCooldown--;
         chestOpenRefreshCooldown--;
-        chestCacheSaveCooldown--;
+        storageSaveCooldown--;
 
         if (chestScanCooldown <= 0) {
             scanNearbyChests(mc);
             chestScanCooldown = CHEST_DISCOVERY_INTERVAL_TICKS;
+        }
+
+        if (--machineScanCooldown <= 0) {
+            scanNearbyMachines(mc);
+            machineScanCooldown = MACHINE_SCAN_INTERVAL_TICKS;
         }
 
         if (mc.currentScreen instanceof GuiChest && chestOpenRefreshCooldown <= 0) {
@@ -1977,29 +4303,37 @@ public class ClientBotController {
             chestOpenRefreshCooldown = CHEST_OPEN_REFRESH_INTERVAL_TICKS;
         }
 
-        if (chestCacheDirty && chestCacheSaveCooldown <= 0) {
-            saveChestCache();
-            chestCacheSaveCooldown = CHEST_CACHE_SAVE_INTERVAL_TICKS;
+        if (storageSaveCooldown <= 0) {
+            storage.saveIfDirty();
+            storageSaveCooldown = STORAGE_SAVE_INTERVAL_TICKS;
         }
     }
 
-    private synchronized void appendChestContext(StringBuilder body) {
-        for (Map.Entry<String, Integer> e : cachedItemTotals.entrySet()) {
-            body.append("base ")
-                .append(e.getKey())
-                .append("=")
-                .append(e.getValue())
-                .append('\n');
-        }
+    /** Which server, or which singleplayer world, the client is in; empty when unknown (memory is then not saved). */
+    private static String serverIdentity(Minecraft mc) {
+        if (mc.isSingleplayer() && mc.getIntegratedServer() != null) return "sp:" + mc.getIntegratedServer()
+            .getFolderName();
+        ServerData server = mc.func_147104_D();
+        return server == null || server.serverIP == null ? ""
+            : "mp:" + server.serverIP.trim()
+                .toLowerCase(Locale.ROOT);
     }
 
-    private synchronized void scanNearbyChests(Minecraft mc) {
+    /**
+     * Adds the chests around the player to memory and refreshes the open one. Remembered chests elsewhere are kept;
+     * one is forgotten only when its chunk is loaded and the block there is no longer a chest.
+     */
+    private void scanNearbyChests(Minecraft mc) {
         if (mc == null || mc.theWorld == null || mc.thePlayer == null) return;
-        World world = mc.theWorld;
+        final World world = mc.theWorld;
         int dim = world.provider.dimensionId;
         int playerChunkX = MathHelper.floor_double(mc.thePlayer.posX) >> 4;
         int playerChunkZ = MathHelper.floor_double(mc.thePlayer.posZ) >> 4;
-        Map<ChestKey, ChestSnapshot> next = new HashMap<ChestKey, ChestSnapshot>();
+        ChestKey craftChest;
+        synchronized (this) {
+            ClientTask task = tasks.peek();
+            craftChest = task != null && task.kind == TaskKind.CRAFT ? task.activeChest : null;
+        }
         List loaded = world.loadedTileEntityList;
         for (int i = 0; i < loaded.size(); i++) {
             Object o = loaded.get(i);
@@ -2014,21 +4348,29 @@ public class ClientBotController {
                 continue;
             }
             ChestKey key = canonicalChestKey(world, te, dim);
-            if (next.containsKey(key)) continue;
-            IInventory inventory = (IInventory) te;
-            boolean trusted = isOpenInventory(mc.thePlayer, inventory);
-            ChestSnapshot previous = chestCache.get(key);
-            ChestSnapshot snapshot = trusted ? snapshotOpenStorage(mc.thePlayer, world.getTotalWorldTime())
-                : previous != null && previous.trusted ? previous
-                    : snapshotInventory(inventory, world.getTotalWorldTime(), false);
-            next.put(key, snapshot);
+            String block = blockId(world, key.x, key.y, key.z);
+            // The chest a craft has open is recorded by the craft, which tells its own transfers from surprises.
+            if (!isOpenInventory(mc.thePlayer, (IInventory) te)) storage.discover(key, block);
+            else if (!key.equals(craftChest))
+                storage.record(key, block, openStorageItems(mc.thePlayer), System.currentTimeMillis(), false);
         }
-        if (!next.equals(chestCache)) {
-            chestCache.clear();
-            chestCache.putAll(next);
-            chestCacheDirty = true;
-            recomputeCachedTotals();
-        }
+        storage.sweep(dim, new StorageMemory.BlockView() {
+
+            @Override
+            public boolean isLoaded(int x, int z) {
+                return !world.getChunkFromBlockCoords(x, z)
+                    .isEmpty();
+            }
+
+            @Override
+            public boolean isChest(int x, int y, int z) {
+                return isChestBlock(world, x, y, z);
+            }
+        });
+    }
+
+    private static String blockId(World world, int x, int y, int z) {
+        return String.valueOf(Block.blockRegistry.getNameForObject(world.getBlock(x, y, z)));
     }
 
     private boolean isChestBlock(World world, int x, int y, int z) {
@@ -2037,7 +4379,8 @@ public class ClientBotController {
         Object keyObj = Block.blockRegistry.getNameForObject(b);
         if (keyObj == null) return false;
         String name = String.valueOf(keyObj);
-        return name.contains("chest");
+        return name.toLowerCase(Locale.ROOT)
+            .contains("chest");
     }
 
     private ChestKey canonicalChestKey(World world, TileEntity tile, int dimension) {
@@ -2072,109 +4415,6 @@ public class ClientBotController {
             }
         }
         return false;
-    }
-
-    private ChestSnapshot snapshotInventory(IInventory inv, long when, boolean trusted) {
-        Map<String, Integer> counts = new HashMap<String, Integer>();
-        int size = inv.getSizeInventory();
-        for (int i = 0; i < size; i++) {
-            ItemStack s = inv.getStackInSlot(i);
-            if (s == null || s.stackSize <= 0) continue;
-            String key = stackKey(s) + ":" + s.getItemDamage();
-            Integer seen = counts.get(key);
-            counts.put(key, Integer.valueOf((seen == null ? 0 : seen.intValue()) + s.stackSize));
-        }
-        return new ChestSnapshot(counts, when, trusted);
-    }
-
-    private synchronized void recomputeCachedTotals() {
-        cachedItemTotals.clear();
-        for (ChestSnapshot snap : chestCache.values()) {
-            for (Map.Entry<String, Integer> e : snap.items.entrySet()) {
-                Integer seen = cachedItemTotals.get(e.getKey());
-                cachedItemTotals.put(
-                    e.getKey(),
-                    Integer.valueOf(
-                        (seen == null ? 0 : seen.intValue()) + e.getValue()
-                            .intValue()));
-            }
-        }
-    }
-
-    private synchronized void loadChestCacheIfNeeded() {
-        if (chestCacheLoaded) return;
-        chestCacheLoaded = true;
-        if (!LOAD_CHEST_CACHE_FROM_DISK) return;
-        File file = new File(CHEST_CACHE_FILE);
-        if (!file.exists()) return;
-        BufferedReader in = null;
-        try {
-            in = new BufferedReader(new InputStreamReader(new FileInputStream(file), "UTF-8"));
-            String line;
-            while ((line = in.readLine()) != null) {
-                String trimmed = line.trim();
-                if (trimmed.length() == 0 || trimmed.startsWith("#")) continue;
-                String[] parts = trimmed.split("\t");
-                if (parts.length != 6) continue;
-                int dim = Integer.parseInt(parts[0]);
-                int x = Integer.parseInt(parts[1]);
-                int y = Integer.parseInt(parts[2]);
-                int z = Integer.parseInt(parts[3]);
-                String itemKey = parts[4];
-                int count = Integer.parseInt(parts[5]);
-                ChestKey key = new ChestKey(dim, x, y, z);
-                ChestSnapshot snap = chestCache.get(key);
-                if (snap == null) {
-                    snap = new ChestSnapshot(new HashMap<String, Integer>(), 0L, false);
-                    chestCache.put(key, snap);
-                }
-                Integer seen = snap.items.get(itemKey);
-                snap.items.put(itemKey, Integer.valueOf((seen == null ? 0 : seen.intValue()) + count));
-            }
-            recomputeCachedTotals();
-        } catch (Exception ignored) {
-            chestCache.clear();
-            cachedItemTotals.clear();
-        } finally {
-            try {
-                if (in != null) in.close();
-            } catch (Exception ignored) {}
-        }
-    }
-
-    private synchronized void saveChestCache() {
-        File file = new File(CHEST_CACHE_FILE);
-        BufferedWriter out = null;
-        try {
-            if (file.getParentFile() != null) file.getParentFile()
-                .mkdirs();
-            out = new BufferedWriter(new FileWriter(file, false));
-            out.write("# dim\tx\ty\tz\titem\tcount");
-            out.newLine();
-            for (Map.Entry<ChestKey, ChestSnapshot> e : chestCache.entrySet()) {
-                ChestKey key = e.getKey();
-                ChestSnapshot snap = e.getValue();
-                for (Map.Entry<String, Integer> item : snap.items.entrySet()) {
-                    out.write(
-                        key.dim + "\t"
-                            + key.x
-                            + "\t"
-                            + key.y
-                            + "\t"
-                            + key.z
-                            + "\t"
-                            + item.getKey()
-                            + "\t"
-                            + item.getValue());
-                    out.newLine();
-                }
-            }
-            chestCacheDirty = false;
-        } catch (Exception ignored) {} finally {
-            try {
-                if (out != null) out.close();
-            } catch (Exception ignored) {}
-        }
     }
 
     private synchronized void loadColdChunkCacheIfNeeded() {
@@ -2262,23 +4502,40 @@ public class ClientBotController {
         }
     }
 
-    private boolean breakBlock(Minecraft mc, int x, int y, int z) {
+    /**
+     * Digs with the vanilla protocol: start, accumulate the player's relative hardness each tick, then finish. The
+     * player
+     * controller cannot do this for a bot, because Minecraft resets its dig progress on every tick the attack key is
+     * not
+     * held. The block only counts as broken once the server has replaced it with air.
+     */
+    private boolean digBlock(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        int x = task.x;
+        int y = task.y;
+        int z = task.z;
         Block block = mc.theWorld.getBlock(x, y, z);
-        if (block == null || block.isAir(mc.theWorld, x, y, z)) {
+        if (block.isAir(mc.theWorld, x, y, z)) {
             applySingleBlockUpdate(mc.theWorld, x, y, z);
             return true;
         }
-        if (mc.playerController == null) {
-            return false;
+        player.swingItem();
+        if (task.digProgress < 0F) {
+            mc.getNetHandler()
+                .addToSendQueue(new C07PacketPlayerDigging(0, x, y, z, DIG_FACE));
+            task.digProgress = 0F;
+            task.digWaitTicks = 0;
         }
-        mc.thePlayer.swingItem();
-        mc.playerController.onPlayerDamageBlock(x, y, z, 1);
-        Block after = mc.theWorld.getBlock(x, y, z);
-        applySingleBlockUpdate(mc.theWorld, x, y, z);
-        if (after != null && !after.isAir(mc.theWorld, x, y, z)) {
-            markChunkUnexpected(mc, x, z);
+        if (task.digProgress < 1F) {
+            task.digProgress += block.getPlayerRelativeBlockHardness(player, mc.theWorld, x, y, z);
+            if (task.digProgress >= 1F) mc.getNetHandler()
+                .addToSendQueue(new C07PacketPlayerDigging(2, x, y, z, DIG_FACE));
+        } else if (++task.digWaitTicks > MAX_DIG_CONFIRM_TICKS) {
+            // The server kept the block (lag or a changed tool); abort and dig again.
+            mc.getNetHandler()
+                .addToSendQueue(new C07PacketPlayerDigging(1, x, y, z, DIG_FACE));
+            task.digProgress = -1F;
         }
-        return after == null || after.isAir(mc.theWorld, x, y, z);
+        return false;
     }
 
     private boolean useOrPlace(Minecraft mc, EntityClientPlayerMP player, int x, int y, int z, int side) {
@@ -2307,119 +4564,9 @@ public class ClientBotController {
         return accepted;
     }
 
-    private boolean moveTo(Minecraft mc, EntityClientPlayerMP p, BlockPos goal, double arriveSq) {
-        if (distSq(p, goal) <= arriveSq) return false;
-        BlockPos start = navigationPosition(mc.theWorld, p);
-        pathRecalcCounter--;
-        boolean changed = lastGoal == null || !lastGoal.equals(goal);
-        if (currentPath.isEmpty() || pathRecalcCounter <= 0 || changed) {
-            currentPath = AStarPathfinder.findPath(mc.theWorld, start, goal, MAX_PATH_NODES);
-            pathRecalcCounter = PATH_RECALC_TICKS;
-            lastGoal = goal;
-        }
-        BlockPos next = currentPath.peek();
-        if (next == null) return false;
-        if (isAtPathNode(p, next)) {
-            currentPath.poll();
-            return true;
-        }
-        double tx = next.x + 0.5D;
-        double tz = next.z + 0.5D;
-        double dx = tx - p.posX;
-        double dz = tz - p.posZ;
-        double d = Math.sqrt(dx * dx + dz * dz);
-        if (d > 0.0001D) {
-            p.motionX = (dx / d) * 0.19D;
-            p.motionZ = (dz / d) * 0.19D;
-            p.rotationYaw = (float) (Math.atan2(dz, dx) * 180.0D / Math.PI) - 90.0F;
-        }
-        if (next.y > start.y) p.motionY = 0.42D;
-        return true;
-    }
-
-    private boolean moveToInteraction(Minecraft mc, EntityClientPlayerMP player, BlockPos target, double arriveSq) {
-        BlockPos start = navigationPosition(mc.theWorld, player);
-        if (isAtInteractionPosition(player, start, target, arriveSq)) return false;
-        pathRecalcCounter--;
-        boolean changed = lastGoal == null || !lastGoal.equals(target);
-        if (currentPath.isEmpty() || pathRecalcCounter <= 0 || changed) {
-            currentPath = AStarPathfinder.findPathToInteraction(mc.theWorld, start, target, MAX_PATH_NODES);
-            pathRecalcCounter = PATH_RECALC_TICKS;
-            lastGoal = target;
-        }
-        BlockPos next = currentPath.peek();
-        if (next == null) return false;
-        if (isAtPathNode(player, next)) {
-            currentPath.poll();
-            return true;
-        }
-        double dx = next.x + 0.5D - player.posX;
-        double dz = next.z + 0.5D - player.posZ;
-        double horizontal = Math.sqrt(dx * dx + dz * dz);
-        if (horizontal > 0.0001D) {
-            player.motionX = (dx / horizontal) * 0.19D;
-            player.motionZ = (dz / horizontal) * 0.19D;
-            player.rotationYaw = (float) (Math.atan2(dz, dx) * 180.0D / Math.PI) - 90.0F;
-        }
-        if (next.y > start.y) player.motionY = 0.42D;
-        return true;
-    }
-
-    private BlockPos navigationPosition(World world, EntityClientPlayerMP player) {
-        BlockPos raw = new BlockPos(
-            MathHelper.floor_double(player.posX),
-            MathHelper.floor_double(player.posY),
-            MathHelper.floor_double(player.posZ));
-        BlockPos normalized = AStarPathfinder.normalizeStandPosition(world, raw);
-        return normalized == null ? raw : normalized;
-    }
-
-    private boolean isAtPathNode(EntityClientPlayerMP player, BlockPos node) {
-        double dx = player.posX - (node.x + 0.5D);
-        double dz = player.posZ - (node.z + 0.5D);
-        return dx * dx + dz * dz < 0.35D && Math.abs(player.posY - node.y) <= 1.25D;
-    }
-
-    private boolean isAtInteractionPosition(World world, EntityClientPlayerMP player, BlockPos target,
-        double arriveSq) {
-        BlockPos position = navigationPosition(world, player);
-        return isAtInteractionPosition(player, position, target, arriveSq);
-    }
-
-    private boolean interactionMovementTimedOut(ClientTask task, EntityClientPlayerMP player) {
-        task.interactionMoveTicks++;
-        if (Double.isNaN(task.lastInteractionX)) task.interactionStallTicks = 0;
-        else {
-            double dx = player.posX - task.lastInteractionX;
-            double dy = player.posY - task.lastInteractionY;
-            double dz = player.posZ - task.lastInteractionZ;
-            if (dx * dx + dy * dy + dz * dz > 0.0025D) task.interactionStallTicks = 0;
-            else task.interactionStallTicks++;
-        }
-        task.lastInteractionX = player.posX;
-        task.lastInteractionY = player.posY;
-        task.lastInteractionZ = player.posZ;
-        return task.interactionMoveTicks > MAX_INTERACTION_MOVE_TICKS || task.interactionStallTicks > 60;
-    }
-
-    private void resetInteractionMovement(ClientTask task) {
-        task.interactionMoveTicks = 0;
-        task.interactionStallTicks = 0;
-        task.lastInteractionX = Double.NaN;
-        task.lastInteractionY = Double.NaN;
-        task.lastInteractionZ = Double.NaN;
-    }
-
-    private boolean isAtInteractionPosition(EntityClientPlayerMP player, BlockPos position, BlockPos target,
-        double arriveSq) {
-        return distSq(player, target) <= arriveSq
-            || isInteractionBlock(position.x, position.y, position.z, target.x, target.y, target.z);
-    }
-
-    static boolean isInteractionBlock(int positionX, int positionY, int positionZ, int targetX, int targetY,
-        int targetZ) {
-        int horizontal = Math.abs(positionX - targetX) + Math.abs(positionZ - targetZ);
-        return horizontal == 1 && Math.abs(positionY - targetY) <= 1;
+    private PlayerNavigator.Step approachBlock(Minecraft mc, EntityClientPlayerMP player, int x, int y, int z) {
+        Pos target = new Pos(x, y, z);
+        return navigator.tick(mc.theWorld, player, Goal.interact(target, null), "approach " + target);
     }
 
     private EntityPlayer findPlayer(Minecraft mc, String name) {
@@ -2439,7 +4586,7 @@ public class ClientBotController {
 
     private double distSq(EntityClientPlayerMP p, BlockPos pos) {
         double dx = p.posX - (pos.x + 0.5D);
-        double dy = p.posY - pos.y;
+        double dy = PlayerNavigator.feetY(p) - pos.y;
         double dz = p.posZ - (pos.z + 0.5D);
         return dx * dx + dy * dy + dz * dz;
     }
@@ -2492,6 +4639,9 @@ public class ClientBotController {
             if ("place".equals(sub) && args.length == 5) {
                 return ParsedCommand.ok(
                     ClientTask.placeBlock(parseInt(args[1]), parseInt(args[2]), parseInt(args[3]), parseInt(args[4])));
+            }
+            if ("eat".equals(sub)) {
+                return ParsedCommand.ok(ClientTask.eat(args.length > 1 ? join(args, 1, args.length - 1) : null));
             }
             if ("craft".equals(sub) && args.length >= 2) {
                 int count = 1;
@@ -2594,13 +4744,17 @@ public class ClientBotController {
         BREAK,
         USE,
         PLACE,
-        CRAFT
+        CRAFT,
+        COMMAND,
+        EAT
     }
 
     private enum CraftPhase {
         NEW,
         PLANNING,
         SCANNING_STORAGE,
+        STASHING,
+        SURVEYING_TANKS,
         RETRIEVING,
         EXECUTING
     }
@@ -2610,7 +4764,11 @@ public class ClientBotController {
         CLEAR_GRID,
         PLACE_INGREDIENTS,
         WAIT_OUTPUT,
-        VERIFY_OUTPUT
+        VERIFY_OUTPUT,
+        SMELTING,
+        FILL_TANK,
+        CONFIGURE_MACHINE,
+        PROCESSING
     }
 
     private static class ClientTask {
@@ -2623,8 +4781,31 @@ public class ClientBotController {
         private CraftPlan craftPlan;
         private Queue<ChestKey> storageScanQueue = new ArrayDeque<ChestKey>();
         private Map<StackKey, Integer> requiredChestItems = new HashMap<StackKey, Integer>();
-        private boolean storageScanCompleted;
+        private int scanRounds;
+        private int chestsScanned;
+        private long scanStartedMs;
+        private int storageReplans;
         private ChestKey activeChest;
+        private boolean activeChestOpened;
+        /** Items the current plan uses, which stashing leaves in the inventory. */
+        private List<StackKey> keptItems = Collections.emptyList();
+        private int slotsNeeded;
+        private final Set<ChestKey> stashTried = new HashSet<ChestKey>();
+        private Slot pendingStash;
+        private int pendingStashCount;
+        private boolean tanksSurveyed;
+        private boolean storageTanksSurveyed;
+        private Queue<BlockPos> tankSurveyQueue = new ArrayDeque<BlockPos>();
+        /** A fluid move was clicked and its result is awaited. */
+        private boolean pourPending;
+        private int levelBefore;
+        /** Fluid moves in a row that changed nothing. */
+        private int pourFailures;
+        private int fluidWaitTicks;
+        /** Whether the food reserve was checked before this task started. */
+        private boolean foodChecked;
+        /** A craft queued only to take food from storage. */
+        private boolean foodFetch;
         private StackKey pendingRetrieval;
         private int retrievalCountBefore;
         private int phaseWaitTicks;
@@ -2633,15 +4814,39 @@ public class ClientBotController {
         private int craftSlotIndex;
         private CraftExecutionStage executionStage = CraftExecutionStage.PREPARE_STATION;
         private BlockPos craftingTable;
+        private BlockPos furnace;
+        private int smeltsToLoad;
+        private Map<StackKey, Integer> fuelToLoad;
+        private int furnaceProgress;
+        private int collectAttempts;
+        /** How many of the item in a machine's output slot the inventory held at the last click on it. */
+        private int collectedCount;
+        private BlockPos machine;
+        private final Set<BlockPos> unusableMachines = new HashSet<BlockPos>();
+        private Map<IngredientRequirement, Integer> machineInputs;
+        private long machineProgress;
+        private int machineStallTicks;
+        private boolean machineStarted;
+        private int machineOpenTicks;
+        private int autoOutputMachines;
+        private int refusedMachines;
+        private Future<CraftPlan> pendingPlan;
+        private StackKey craftMissingKey;
         private int outputCountBefore;
+        private int rejectionsBefore;
+        private float digProgress = -1F;
+        private long chatMark = -1L;
+        private int collectTicks = -1;
+        private int eatStage;
+        /** How long eating the chosen food takes. */
+        private int eatTicks;
+        private StackKey foodKey;
+        private int foodBefore;
+        private int hungerBefore;
+        private int digWaitTicks;
         private int rejectedRecipeCount;
         private String lastRejectedRecipeId;
         private String craftMissing;
-        private int interactionMoveTicks;
-        private int interactionStallTicks;
-        private double lastInteractionX = Double.NaN;
-        private double lastInteractionY = Double.NaN;
-        private double lastInteractionZ = Double.NaN;
 
         private ClientTask(TaskKind k, int x, int y, int z, int side, String tp, String iq, int tc) {
             kind = k;
@@ -2672,6 +4877,14 @@ public class ClientBotController {
 
         private static ClientTask placeBlock(int x, int y, int z, int s) {
             return new ClientTask(TaskKind.PLACE, x, y, z, s, null, null, 0);
+        }
+
+        private static ClientTask eat(String food) {
+            return new ClientTask(TaskKind.EAT, 0, 0, 0, 1, null, food, 0);
+        }
+
+        private static ClientTask serverCommand(String command) {
+            return new ClientTask(TaskKind.COMMAND, 0, 0, 0, 1, null, command, 0);
         }
 
         private static ClientTask craft(String q, int c) {
@@ -2743,69 +4956,6 @@ public class ClientBotController {
                 emitted++;
             }
             return sb.toString();
-        }
-    }
-
-    private static class ChestKey {
-
-        private final int dim;
-        private final int x;
-        private final int y;
-        private final int z;
-
-        private ChestKey(int dim, int x, int y, int z) {
-            this.dim = dim;
-            this.x = x;
-            this.y = y;
-            this.z = z;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (!(o instanceof ChestKey)) return false;
-            ChestKey c = (ChestKey) o;
-            return dim == c.dim && x == c.x && y == c.y && z == c.z;
-        }
-
-        @Override
-        public int hashCode() {
-            int h = dim;
-            h = 31 * h + x;
-            h = 31 * h + y;
-            h = 31 * h + z;
-            return h;
-        }
-    }
-
-    private static class ChestSnapshot {
-
-        private final Map<String, Integer> items;
-        private final Map<StackKey, Integer> exactItems;
-        private final long updatedAtTick;
-        private final boolean trusted;
-
-        private ChestSnapshot(Map<String, Integer> items, long updatedAtTick, boolean trusted) {
-            this(items, new HashMap<StackKey, Integer>(), updatedAtTick, trusted);
-        }
-
-        private ChestSnapshot(Map<String, Integer> items, Map<StackKey, Integer> exactItems, long updatedAtTick,
-            boolean trusted) {
-            this.items = items;
-            this.exactItems = exactItems;
-            this.updatedAtTick = updatedAtTick;
-            this.trusted = trusted;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (!(o instanceof ChestSnapshot)) return false;
-            ChestSnapshot s = (ChestSnapshot) o;
-            return trusted == s.trusted && items.equals(s.items) && exactItems.equals(s.exactItems);
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * (31 * items.hashCode() + exactItems.hashCode()) + (trusted ? 1 : 0);
         }
     }
 
@@ -2883,6 +5033,43 @@ public class ClientBotController {
         }
     }
 
+    /** A tank or sink that fills containers, and the fluid it held when last scanned. */
+    private static final class FluidSource {
+
+        private final BlockPos at;
+        private final String fluid;
+
+        private FluidSource(BlockPos at, String fluid) {
+            this.at = at;
+            this.fluid = fluid;
+        }
+    }
+
+    /**
+     * A machine's tanks as last seen: whether it has each (GTNH machines show a tank only when their recipe map uses
+     * it), and the fluid and amount in each.
+     */
+    private static final class TankReading {
+
+        private final boolean hasTank;
+        private final boolean hasOutputTank;
+        private final String fluid;
+        private final int amount;
+        private final String outFluid;
+
+        private TankReading(boolean hasTank, boolean hasOutputTank, FluidStack input, FluidStack output) {
+            this.hasTank = hasTank;
+            this.hasOutputTank = hasOutputTank;
+            this.fluid = input == null ? null
+                : input.getFluid()
+                    .getName();
+            this.amount = input == null ? 0 : input.amount;
+            this.outFluid = output == null ? null
+                : output.getFluid()
+                    .getName();
+        }
+    }
+
     private static class BlockPos {
 
         private final int x, y, z;
@@ -2907,119 +5094,10 @@ public class ClientBotController {
             h = 31 * h + z;
             return h;
         }
-    }
 
-    private static class AStarPathfinder {
-
-        private static Queue<BlockPos> findPath(World world, BlockPos start, BlockPos goal, int maxNodes) {
-            return findPath(world, start, goal, maxNodes, false);
-        }
-
-        private static Queue<BlockPos> findPathToInteraction(World world, BlockPos start, BlockPos target,
-            int maxNodes) {
-            return findPath(world, start, target, maxNodes, true);
-        }
-
-        private static Queue<BlockPos> findPath(World world, BlockPos start, BlockPos goal, int maxNodes,
-            boolean interactionTarget) {
-            BlockPos normalizedStart = normalizeStandPosition(world, start);
-            if (normalizedStart == null) return new ArrayDeque<BlockPos>();
-            start = normalizedStart;
-            if (!interactionTarget) {
-                BlockPos normalizedGoal = normalizeStandPosition(world, goal);
-                if (normalizedGoal == null) return new ArrayDeque<BlockPos>();
-                goal = normalizedGoal;
-            }
-            if (reached(start, goal, interactionTarget)) return new ArrayDeque<BlockPos>();
-            PriorityQueue<PathNode> open = new PriorityQueue<PathNode>(64, new Comparator<PathNode>() {
-
-                @Override
-                public int compare(PathNode a, PathNode b) {
-                    return a.f - b.f;
-                }
-            });
-            Set<BlockPos> closed = new HashSet<BlockPos>();
-            Map<BlockPos, PathNode> nodes = new HashMap<BlockPos, PathNode>();
-            PathNode first = new PathNode(start, null, 0, h(start, goal));
-            open.add(first);
-            nodes.put(start, first);
-            int expanded = 0;
-            while (!open.isEmpty() && expanded < maxNodes) {
-                PathNode cur = open.poll();
-                if (reached(cur.pos, goal, interactionTarget)) return build(cur);
-                if (closed.contains(cur.pos)) continue;
-                closed.add(cur.pos);
-                expanded++;
-                int[][] dirs = new int[][] { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
-                for (int i = 0; i < dirs.length; i++) {
-                    int[] levels = new int[] { cur.pos.y, cur.pos.y + 1, cur.pos.y - 1 };
-                    for (int j = 0; j < levels.length; j++) {
-                        BlockPos next = new BlockPos(cur.pos.x + dirs[i][0], levels[j], cur.pos.z + dirs[i][1]);
-                        if (!canStand(world, next) || closed.contains(next)) continue;
-                        int g = cur.g + 1 + Math.abs(next.y - cur.pos.y);
-                        PathNode seen = nodes.get(next);
-                        if (seen == null || g < seen.g) {
-                            PathNode n = new PathNode(next, cur, g, h(next, goal));
-                            nodes.put(next, n);
-                            open.add(n);
-                        }
-                    }
-                }
-            }
-            return new ArrayDeque<BlockPos>();
-        }
-
-        private static BlockPos normalizeStandPosition(World world, BlockPos requested) {
-            int[] offsets = new int[] { 0, -1, 1, -2, 2 };
-            for (int i = 0; i < offsets.length; i++) {
-                BlockPos candidate = new BlockPos(requested.x, requested.y + offsets[i], requested.z);
-                if (canStand(world, candidate)) return candidate;
-            }
-            return null;
-        }
-
-        private static boolean reached(BlockPos position, BlockPos target, boolean interactionTarget) {
-            if (!interactionTarget) return position.equals(target);
-            return isInteractionBlock(position.x, position.y, position.z, target.x, target.y, target.z);
-        }
-
-        private static boolean canStand(World world, BlockPos p) {
-            return isPass(world, p.x, p.y, p.z) && isPass(world, p.x, p.y + 1, p.z)
-                && !isPass(world, p.x, p.y - 1, p.z);
-        }
-
-        private static boolean isPass(World world, int x, int y, int z) {
-            Block b = world.getBlock(x, y, z);
-            return b == null || b.isAir(world, x, y, z) || b.getBlocksMovement(world, x, y, z);
-        }
-
-        private static int h(BlockPos a, BlockPos b) {
-            return Math.abs(a.x - b.x) + Math.abs(a.y - b.y) + Math.abs(a.z - b.z);
-        }
-
-        private static Queue<BlockPos> build(PathNode end) {
-            ArrayDeque<BlockPos> q = new ArrayDeque<BlockPos>();
-            PathNode c = end;
-            while (c != null) {
-                q.addFirst(c.pos);
-                c = c.parent;
-            }
-            if (!q.isEmpty()) q.pollFirst();
-            return q;
-        }
-
-        private static class PathNode {
-
-            private final BlockPos pos;
-            private final PathNode parent;
-            private final int g, f;
-
-            private PathNode(BlockPos pos, PathNode parent, int g, int h) {
-                this.pos = pos;
-                this.parent = parent;
-                this.g = g;
-                this.f = g + h;
-            }
+        @Override
+        public String toString() {
+            return x + "," + y + "," + z;
         }
     }
 }

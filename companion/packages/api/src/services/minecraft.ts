@@ -28,7 +28,7 @@ export class MinecraftClient {
 	}
 
 	health() {
-		return this.request("GET", "/v1/health");
+		return this.request("GET", "/v1/health", undefined, false);
 	}
 
 	pair(code: string) {

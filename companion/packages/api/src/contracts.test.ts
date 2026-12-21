@@ -74,6 +74,7 @@ describe("public contracts", () => {
 			item: "",
 			count: 1,
 			query: "",
+			command: "",
 			question: "",
 			summary: "",
 			error: "",

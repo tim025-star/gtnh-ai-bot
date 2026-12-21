@@ -12,17 +12,6 @@ import org.junit.jupiter.api.Test;
 class ClientBotControllerTest {
 
     @Test
-    void interactionBlockAllowsAdjacentOneBlockHeightDifference() {
-        assertTrue(ClientBotController.isInteractionBlock(757, 64, -153, 758, 63, -153));
-    }
-
-    @Test
-    void interactionBlockRejectsDiagonalAndDistantPositions() {
-        assertFalse(ClientBotController.isInteractionBlock(757, 64, -153, 758, 64, -152));
-        assertFalse(ClientBotController.isInteractionBlock(757, 64, -153, 759, 64, -153));
-    }
-
-    @Test
     void aTimedOutBridgeRequestCannotExecuteOnALaterTick() {
         ClientBotController controller = new ClientBotController();
         final int[] executions = { 0 };
@@ -34,5 +23,12 @@ class ClientBotControllerTest {
         controller.processApiCalls();
 
         assertEquals(0, executions[0]);
+    }
+
+    @Test
+    void aBotLeftIdleAfterATaskStaysProtectedUntilSomeoneUsesTheGame() {
+        assertTrue(ClientBotController.unattended(false, true, 61000L));
+        assertFalse(ClientBotController.unattended(false, true, 1000L));
+        assertFalse(ClientBotController.unattended(false, false, 61000L));
     }
 }

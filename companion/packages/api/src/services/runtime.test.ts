@@ -195,6 +195,34 @@ describe("goal action lifecycle", () => {
 		);
 	});
 
+	it("marks a goal interrupted, not failed, after a safety disconnect", async () => {
+		codex.runDecision.mockResolvedValue(decision);
+		bridge.actionStatus.mockResolvedValue({
+			ok: true,
+			action: {
+				...tracked,
+				status: "failed",
+				message: "Disconnected for safety: Zombie came within 4 blocks",
+			},
+		});
+		bridge.snapshot
+			.mockResolvedValueOnce({
+				ok: true,
+				controlSource: "idle",
+				controlRevision: 0,
+			})
+			.mockResolvedValue({
+				ok: false,
+				lastInterruption: { reason: "Zombie came within 4 blocks", time: 1 },
+			});
+		const run = await startGoal(runtime, "Move");
+		await vi.waitFor(async () =>
+			expect((await runtime.getRun(run.id))?.status).toBe("interrupted"),
+		);
+		expect((await runtime.getRun(run.id))?.error).toBeNull();
+		expect(bridge.stop).not.toHaveBeenCalled();
+	});
+
 	it("preserves in-game control when Minecraft rejects a stale decision", async () => {
 		codex.runDecision.mockResolvedValue(decision);
 		bridge.action.mockRejectedValue(

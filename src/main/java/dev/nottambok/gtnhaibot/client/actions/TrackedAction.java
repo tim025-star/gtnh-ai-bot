@@ -83,7 +83,7 @@ public final class TrackedAction {
         if (isTerminal()) return;
         this.status = status;
         this.phase = safe(phase, 80);
-        this.message = safe(message, 500);
+        this.message = safe(message, 4000);
         this.updatedAt = System.currentTimeMillis();
     }
 

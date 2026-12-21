@@ -2,6 +2,12 @@ import { z } from "zod";
 
 const coordinate = z.number().int().min(-30_000_000).max(30_000_000);
 const side = z.number().int().min(0).max(5);
+// One slash command, within Minecraft 1.7.10's 100-character chat limit.
+const serverCommand = z
+	.string()
+	.trim()
+	.max(100)
+	.regex(/^\/[^\r\n]+$/, "Must be a single slash command");
 
 export const botActionSchema = z.discriminatedUnion("type", [
 	z.object({
@@ -47,6 +53,14 @@ export const botActionSchema = z.discriminatedUnion("type", [
 		type: z.literal("diagnose"),
 		query: z.string().trim().max(160).default(""),
 	}),
+	z.object({
+		type: z.literal("eat"),
+		item: z.string().trim().max(160).default(""),
+	}),
+	z.object({
+		type: z.literal("command"),
+		command: serverCommand,
+	}),
 ]);
 
 export type BotAction = z.infer<typeof botActionSchema>;
@@ -56,7 +70,7 @@ export const minecraftTrackedActionSchema = z.object({
 	type: z.string().min(1).max(40),
 	status: z.enum(["accepted", "running", "completed", "failed", "cancelled"]),
 	phase: z.string().max(80),
-	message: z.string().max(500),
+	message: z.string().max(4000),
 	createdAt: z.number().int().nonnegative(),
 	updatedAt: z.number().int().nonnegative(),
 });
@@ -69,6 +83,11 @@ export const minecraftActionResponseSchema = z.object({
 export type MinecraftTrackedAction = z.infer<
 	typeof minecraftTrackedActionSchema
 >;
+
+/** The mod's record of its last safety disconnect, reported in snapshots. */
+export const minecraftInterruptionSchema = z.object({
+	reason: z.string().min(1).max(500),
+});
 
 export const agentDecisionSchema = z.discriminatedUnion("kind", [
 	z.object({
@@ -101,6 +120,8 @@ const agentDecisionWireSchema = z.object({
 		"craft",
 		"selectItem",
 		"diagnose",
+		"eat",
+		"command",
 		"none",
 	]),
 	x: coordinate,
@@ -111,6 +132,7 @@ const agentDecisionWireSchema = z.object({
 	item: z.string().max(160),
 	count: z.number().int().min(1).max(64),
 	query: z.string().max(160),
+	command: z.string().max(100),
 	question: z.string().max(500),
 	summary: z.string().max(1000),
 	error: z.string().max(1000),
@@ -175,6 +197,12 @@ export function parseAgentDecision(value: unknown): AgentDecision {
 					break;
 				case "diagnose":
 					action = { type: wire.actionType, query: wire.query };
+					break;
+				case "eat":
+					action = { type: wire.actionType, item: wire.item };
+					break;
+				case "command":
+					action = { type: wire.actionType, command: wire.command };
 					break;
 				case "none":
 					throw new Error("Action decision did not include an action type");

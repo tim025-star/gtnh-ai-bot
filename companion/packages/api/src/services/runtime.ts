@@ -9,7 +9,13 @@ import {
 } from "@companion/db/schema/index";
 import { env } from "@companion/env/server";
 import { desc, eq } from "drizzle-orm";
-import type { BotAction, BotSettings } from "../contracts";
+import {
+	type AgentDecision,
+	type BotAction,
+	type BotSettings,
+	minecraftInterruptionSchema,
+} from "../contracts";
+import { ClaudeCliPlanner } from "./claude";
 import { CodexAppServer } from "./codex";
 import { KnowledgeService } from "./knowledge";
 import { MinecraftClient, MinecraftHttpError } from "./minecraft";
@@ -26,8 +32,21 @@ type ActiveRun = {
 	extraInput?: string;
 };
 
+type Planner = Pick<CodexAppServer, "startThread" | "ensureThread"> & {
+	runDecision(
+		threadId: string,
+		prompt: string,
+		effort: string,
+		signal?: AbortSignal,
+		model?: string | null,
+		cwd?: string,
+	): Promise<AgentDecision>;
+};
+
 export class RuntimeService {
 	readonly codex = new CodexAppServer();
+	private readonly planner: Planner =
+		env.AGENT_PROVIDER === "claude" ? new ClaudeCliPlanner() : this.codex;
 	readonly knowledge = new KnowledgeService();
 	private active: ActiveRun | null = null;
 	private ready: Promise<void>;
@@ -283,7 +302,7 @@ export class RuntimeService {
 			if (!run) throw new Error("Goal run disappeared");
 			let threadId = run.codexThreadId;
 			if (!threadId) {
-				threadId = await this.codex.startThread(
+				threadId = await this.planner.startThread(
 					config.model,
 					this.agentWorkspace,
 				);
@@ -292,7 +311,7 @@ export class RuntimeService {
 					.set({ codexThreadId: threadId, updatedAt: new Date() })
 					.where(eq(goalRuns.id, active.id));
 			} else {
-				await this.codex.ensureThread(
+				await this.planner.ensureThread(
 					threadId,
 					config.model,
 					this.agentWorkspace,
@@ -314,7 +333,20 @@ export class RuntimeService {
 				}
 				const snapshot = await client.snapshot(active.controller.signal);
 				ensureRunning();
-				if (!snapshot.ok) throw new Error("Minecraft world is not connected");
+				if (!snapshot.ok) {
+					// A safety disconnect pauses the goal: reconnect, then resume it.
+					const interruption = minecraftInterruptionSchema.safeParse(
+						snapshot.lastInterruption,
+					);
+					if (!interruption.success)
+						throw new Error("Minecraft world is not connected");
+					await this.finish(
+						active.id,
+						"interrupted",
+						`The bot left the server for safety: ${interruption.data.reason}`,
+					);
+					break;
+				}
 				if (!Number.isSafeInteger(snapshot.controlRevision))
 					throw new Error("Minecraft returned an invalid control revision");
 				if (snapshot.controlSource === "game") {
@@ -337,11 +369,13 @@ export class RuntimeService {
 					`Previous result: ${previous.slice(0, 4_000)}`,
 					"Return one decision only.",
 				].join("\n");
-				const decision = await this.codex.runDecision(
+				const decision = await this.planner.runDecision(
 					threadId,
 					prompt,
 					config.reasoningEffort,
 					active.controller.signal,
+					config.model,
+					this.agentWorkspace,
 				);
 				ensureRunning();
 				await db

@@ -196,6 +196,22 @@ public class BotControlServer {
             if (query.length() > 160 || query.indexOf('\n') >= 0 || query.indexOf('\r') >= 0)
                 throw new BadRequest(400, "query is invalid");
             result = controller.completeImmediateAction(actionId, type, controller.diagnose(query));
+        } else if ("eat".equals(type)) {
+            String item = action.has("item") ? string(action, "item").trim() : "";
+            if (item.length() > 160 || item.indexOf('\n') >= 0 || item.indexOf('\r') >= 0)
+                throw new BadRequest(400, "item is invalid");
+            result = controller.enqueueFromWeb(actionId, type, item.isEmpty() ? "eat" : "eat " + item);
+        } else if ("command".equals(type)) {
+            String command = string(action, "command").trim();
+            if (!command.startsWith("/") || command.length() < 2
+                || command.length() > 100
+                || command.indexOf('\n') >= 0
+                || command.indexOf('\r') >= 0)
+                throw new BadRequest(400, "command must be one slash command of at most 100 characters");
+            if (!controller.areServerCommandsAllowed()) throw new BadRequest(
+                403,
+                "Server commands are disabled; set allowServerCommands=true in config/gtnh-ai-bot.properties");
+            result = controller.enqueueServerCommand(actionId, command);
         } else {
             throw new BadRequest(400, "Unknown action type");
         }

@@ -16,6 +16,21 @@ public final class StackKey {
         this.nbt = nbt == null ? "" : nbt;
     }
 
+    /**
+     * Parses an item request: a registry id, optionally followed by {@code @damage} to name one variant, as GregTech
+     * parts all share a handful of item ids. Without a damage value every variant matches.
+     */
+    public static StackKey parse(String query) {
+        String trimmed = query == null ? "" : query.trim();
+        int at = trimmed.lastIndexOf('@');
+        if (at > 0 && at < trimmed.length() - 1) {
+            try {
+                return new StackKey(trimmed.substring(0, at), Integer.parseInt(trimmed.substring(at + 1)), "");
+            } catch (NumberFormatException ignored) {}
+        }
+        return new StackKey(trimmed, WILDCARD_DAMAGE, "");
+    }
+
     public String getItemId() {
         return itemId;
     }

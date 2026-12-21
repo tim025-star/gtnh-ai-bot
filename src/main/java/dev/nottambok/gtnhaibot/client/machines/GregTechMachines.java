@@ -1,0 +1,489 @@
+package dev.nottambok.gtnhaibot.client.machines;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.function.Consumer;
+
+import net.minecraft.inventory.Container;
+import net.minecraft.inventory.Slot;
+import net.minecraft.item.ItemStack;
+import net.minecraft.network.PacketBuffer;
+import net.minecraft.tileentity.TileEntity;
+import net.minecraftforge.common.util.ForgeDirection;
+import net.minecraftforge.fluids.FluidStack;
+
+/**
+ * Reads GregTech machines through reflection, so the mod needs no GregTech dependency and degrades to nothing on a
+ * pack without it. Only single-block basic machines are operable: they share one GUI and inventory layout.
+ */
+public final class GregTechMachines {
+
+    /** A machine found in the world. */
+    public static final class Machine {
+
+        public final int x, y, z;
+        public final String name;
+        public final List<String> recipeMaps;
+        /** The highest EU/t a recipe may draw on this machine. */
+        public final long voltage;
+        /**
+         * True for single-block basic machines the bot may load and empty: switched on and without covers, since a
+         * cover (conveyor, robot arm) moves items on its own and marks a machine that belongs to an automated line.
+         */
+        public final boolean operable;
+        public final boolean active;
+        /** False for steam machines, which are slower and stop when their boiler runs dry. */
+        public final boolean electric;
+
+        Machine(int x, int y, int z, String name, List<String> recipeMaps, long voltage, boolean operable,
+            boolean active, boolean electric) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.name = name;
+            this.recipeMaps = recipeMaps;
+            this.voltage = voltage;
+            this.operable = operable;
+            this.active = active;
+            this.electric = electric;
+        }
+    }
+
+    /** Where a basic machine keeps each kind of slot, as indices into its inventory. */
+    public static final class Layout {
+
+        public final int firstInput, inputCount, firstOutput, outputCount, circuitSlot;
+
+        Layout(int firstInput, int inputCount, int firstOutput, int outputCount, int circuitSlot) {
+            this.firstInput = firstInput;
+            this.inputCount = inputCount;
+            this.firstOutput = firstOutput;
+            this.outputCount = outputCount;
+            this.circuitSlot = circuitSlot;
+        }
+
+        public boolean isInput(int index) {
+            return index >= firstInput && index < firstInput + inputCount;
+        }
+
+        public boolean isOutput(int index) {
+            return index >= firstOutput && index < firstOutput + outputCount;
+        }
+    }
+
+    private static Class<?> gregTechTile;
+    private static Class<?> basicMachine;
+    private static Class<?> recipeMapWorkable;
+    private static Class<?> slotItemHandler;
+    private static long[] voltages;
+    private static boolean loaded;
+
+    private GregTechMachines() {}
+
+    private static synchronized boolean available() {
+        if (!loaded) {
+            loaded = true;
+            try {
+                gregTechTile = Class.forName("gregtech.api.interfaces.tileentity.IGregTechTileEntity");
+                basicMachine = Class.forName("gregtech.api.metatileentity.implementations.MTEBasicMachine");
+                recipeMapWorkable = Class.forName("gregtech.api.interfaces.tileentity.RecipeMapWorkable");
+                voltages = (long[]) Class.forName("gregtech.api.enums.GTValues")
+                    .getField("V")
+                    .get(null);
+            } catch (Exception ex) {
+                gregTechTile = null;
+            }
+            try {
+                slotItemHandler = Class.forName("com.gtnewhorizons.modularui.api.forge.SlotItemHandler");
+            } catch (Exception ignored) {}
+        }
+        return gregTechTile != null;
+    }
+
+    /** The machine at a tile entity, or null when it is not a GregTech machine with recipes. */
+    public static Machine read(TileEntity tile) {
+        if (tile == null || !available() || !gregTechTile.isInstance(tile)) return null;
+        try {
+            Object meta = invoke(tile, "getMetaTileEntity");
+            if (meta == null || !recipeMapWorkable.isInstance(meta)) return null;
+            List<String> maps = new ArrayList<String>();
+            Object available = invoke(meta, "getAvailableRecipeMaps");
+            if (available instanceof Collection) {
+                for (Object map : (Collection<?>) available) addMap(maps, map);
+            }
+            if (maps.isEmpty()) addMap(maps, invoke(meta, "getRecipeMap"));
+            if (maps.isEmpty()) return null;
+            boolean operable = basicMachine.isInstance(meta) && !Boolean.FALSE.equals(invoke(tile, "isAllowedToWork"))
+                && !hasCover(tile);
+            long voltage = 0L;
+            Object maxInput = invoke(meta, "maxEUInput");
+            if (maxInput instanceof Number) voltage = ((Number) maxInput).longValue();
+            boolean electric = voltage > 0;
+            if (operable) {
+                Object tier = field(meta, "mTier");
+                // Steam machines report no electrical input; they run the low-voltage recipes of their tier.
+                if (voltage <= 0 && tier instanceof Number)
+                    voltage = voltages[Math.max(0, Math.min(voltages.length - 1, ((Number) tier).intValue()))];
+            }
+            Object name = invoke(meta, "getLocalName");
+            Object active = invoke(tile, "isActive");
+            return new Machine(
+                tile.xCoord,
+                tile.yCoord,
+                tile.zCoord,
+                name == null ? "machine" : String.valueOf(name),
+                Collections.unmodifiableList(maps),
+                voltage,
+                operable,
+                Boolean.TRUE.equals(active),
+                electric);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** The slot layout of the basic machine at a tile entity, or null. */
+    public static Layout layout(TileEntity tile) {
+        Object meta = basicMeta(tile);
+        if (meta == null) return null;
+        try {
+            Object outputs = field(meta, "mOutputItems");
+            return new Layout(
+                ((Number) invoke(meta, "getInputSlot")).intValue(),
+                ((Number) field(meta, "mInputSlotCount")).intValue(),
+                ((Number) invoke(meta, "getOutputSlot")).intValue(),
+                outputs instanceof ItemStack[] ? ((ItemStack[]) outputs).length : 0,
+                ((Number) invoke(meta, "getCircuitSlot")).intValue());
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** The machine's own inventory, which the client mirrors while its GUI is open. */
+    public static ItemStack stackInSlot(TileEntity tile, int index) {
+        Object meta = basicMeta(tile);
+        if (meta == null) return null;
+        try {
+            ItemStack[] inventory = (ItemStack[]) field(meta, "mInventory");
+            return index >= 0 && index < inventory.length ? inventory[index] : null;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    public static boolean isActive(TileEntity tile) {
+        try {
+            return tile != null && Boolean.TRUE.equals(invoke(tile, "isActive"));
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    /**
+     * True when the machine would push finished items out of its output face, where the bot cannot collect them: GT
+     * does so when item auto-output is on, the output face differs from the main face, and something is attached
+     * there. The client learns the auto-output setting only once the machine's GUI has synced it. Unknown counts as
+     * true, so a machine is never trusted blindly.
+     */
+    public static boolean outputsAutomatically(TileEntity tile) {
+        Object meta = basicMeta(tile);
+        if (meta == null) return true;
+        try {
+            if (!Boolean.TRUE.equals(field(meta, "mItemTransfer"))) return false;
+            Object front = invoke(tile, "getFrontFacing");
+            if (front == null || front.equals(field(meta, "mMainFacing"))) return false;
+            return tile.getClass()
+                .getMethod("getTileEntityAtSide", ForgeDirection.class)
+                .invoke(tile, front) != null;
+        } catch (Exception ex) {
+            return true;
+        }
+    }
+
+    /** GTNH storage tanks: super and quantum tanks, and GT++ portable tanks. */
+    private static final String[] STORAGE_TANKS = { "gregtech.common.tileentities.storage.MTEDigitalTankBase",
+        "gtPlusPlus.xmod.gregtech.common.tileentities.storage.MTETieredTank" };
+
+    /**
+     * Whether the tile is a GregTech storage tank. Its GUI has one fluid slot that a click with empty containers on the
+     * cursor drains into them, as a machine's does.
+     */
+    public static boolean isStorageTank(TileEntity tile) {
+        if (tile == null || !available() || !gregTechTile.isInstance(tile)) return false;
+        try {
+            Object meta = invoke(tile, "getMetaTileEntity");
+            for (Class<?> type = meta == null ? null : meta.getClass(); type != null; type = type.getSuperclass())
+                for (String name : STORAGE_TANKS) if (name.equals(type.getName())) return true;
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    /**
+     * A side of the GregTech block without a cover, top first, to right-click for its GUI: a covered side may act on
+     * the cover instead. Returns -1 when every side has one.
+     */
+    public static int uncoveredSide(TileEntity tile) {
+        try {
+            Method hasCover = tile.getClass()
+                .getMethod("hasCoverAtSide", ForgeDirection.class);
+            int[] order = { 1, 2, 3, 4, 5, 0 };
+            for (int side : order)
+                if (!Boolean.TRUE.equals(hasCover.invoke(tile, ForgeDirection.getOrientation(side)))) return side;
+            return -1;
+        } catch (Exception ex) {
+            return 1;
+        }
+    }
+
+    private static boolean hasCover(TileEntity tile) throws Exception {
+        Method hasCover = tile.getClass()
+            .getMethod("hasCoverAtSide", ForgeDirection.class);
+        for (ForgeDirection side : ForgeDirection.VALID_DIRECTIONS)
+            if (Boolean.TRUE.equals(hasCover.invoke(tile, side))) return true;
+        return false;
+    }
+
+    /**
+     * Empties the programmed-circuit slot of the machine GUI that is open, as a shift-right-click on its ghost slot
+     * does. A circuit left from someone else's work could otherwise select a different recipe for the same inputs.
+     * Returns false when the GUI offers no such slot.
+     */
+    public static boolean clearCircuit(Container container, int circuitSlot) {
+        try {
+            List<Object> widgets = syncedWidgets(container);
+            Class<?> clickData = Class.forName("com.gtnewhorizons.modularui.api.widget.Widget$ClickData");
+            final Object shiftRightClick = clickData
+                .getConstructor(int.class, boolean.class, boolean.class, boolean.class)
+                .newInstance(Integer.valueOf(1), Boolean.FALSE, Boolean.TRUE, Boolean.FALSE);
+            final Method write = clickData.getMethod("writeToPacket", PacketBuffer.class);
+            for (Object widget : widgets) {
+                Method isPhantom;
+                try {
+                    isPhantom = widget.getClass()
+                        .getMethod("isPhantom");
+                } catch (NoSuchMethodException notASlot) {
+                    continue;
+                }
+                if (!Boolean.TRUE.equals(isPhantom.invoke(widget))) continue;
+                Object slot = invoke(widget, "getMcSlot");
+                if (!(slot instanceof Slot) || ((Slot) slot).getSlotIndex() != circuitSlot) continue;
+                widget.getClass()
+                    .getMethod("syncToServer", int.class, Consumer.class)
+                    .invoke(widget, Integer.valueOf(2), new Consumer<PacketBuffer>() {
+
+                        @Override
+                        public void accept(PacketBuffer buffer) {
+                            try {
+                                write.invoke(shiftRightClick, buffer);
+                            } catch (Exception ex) {
+                                throw new IllegalStateException(ex);
+                            }
+                        }
+                    });
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    /** The open ModularUI GUI's widgets that sync with the server; empty for any other container. */
+    private static List<Object> syncedWidgets(Container container) {
+        final List<Object> widgets = new ArrayList<Object>();
+        try {
+            Object context = container.getClass()
+                .getMethod("getContext")
+                .invoke(container);
+            context.getClass()
+                .getMethod("forEachWindowBottomToTop", Consumer.class)
+                .invoke(context, new Consumer<Object>() {
+
+                    @Override
+                    public void accept(Object window) {
+                        try {
+                            Object synced = window.getClass()
+                                .getField("syncedWidgets")
+                                .get(window);
+                            if (synced instanceof java.util.Map)
+                                widgets.addAll(((java.util.Map<?, ?>) synced).values());
+                        } catch (Exception ignored) {}
+                    }
+                });
+        } catch (Exception ignored) {}
+        return widgets;
+    }
+
+    /**
+     * A basic machine's input or output tank as its open GUI shows it. The GUI is the only way a player reaches the
+     * tanks: a click pours the containers on the cursor in, or fills empty ones.
+     */
+    public static final class FluidSlot {
+
+        private final Object widget;
+
+        private FluidSlot(Object widget) {
+            this.widget = widget;
+        }
+
+        /** What the tank holds, as last synced to the open GUI, or null when it is empty. */
+        public FluidStack getContent() {
+            try {
+                Object content = invoke(widget, "getContent");
+                return content instanceof FluidStack && ((FluidStack) content).amount > 0 ? (FluidStack) content : null;
+            } catch (Exception ex) {
+                return null;
+            }
+        }
+
+        /**
+         * Clicks the slot with whatever is on the cursor, as a player would. Button 0 pours or fills the whole held
+         * stack, any other button one container; filled containers that do not replace the held stack go into the
+         * inventory. The client predicts the result and the server repeats it.
+         */
+        public boolean click(int button) {
+            try {
+                widget.getClass()
+                    .getMethod("onClick", int.class, boolean.class)
+                    .invoke(widget, Integer.valueOf(button), Boolean.FALSE);
+                return true;
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+    }
+
+    /** The input tank's slot in an open basic machine GUI, or null when the machine has none. */
+    public static FluidSlot fluidInput(Container container) {
+        return fluidSlots(container)[0];
+    }
+
+    /** The machine's output tank: a real slot that can only be drained. */
+    public static FluidSlot fluidOutput(Container container) {
+        return fluidSlots(container)[1];
+    }
+
+    /** The input and output tank slots of the open GUI, either null when it shows none, found in one pass. */
+    public static FluidSlot[] fluidSlots(Container container) {
+        FluidSlot[] tanks = new FluidSlot[2];
+        for (Object widget : syncedWidgets(container)) {
+            try {
+                if (!"com.gtnewhorizons.modularui.common.widget.FluidSlotWidget".equals(
+                    widget.getClass()
+                        .getName())
+                    || Boolean.TRUE.equals(invoke(widget, "isPhantom"))) continue;
+                if (Boolean.TRUE.equals(invoke(widget, "canFillSlot"))) {
+                    if (tanks[0] == null) tanks[0] = new FluidSlot(widget);
+                } else if (tanks[1] == null && Boolean.TRUE.equals(invoke(widget, "canDrainSlot")))
+                    tanks[1] = new FluidSlot(widget);
+            } catch (Exception ignored) {}
+        }
+        return tanks;
+    }
+
+    /** True when the machine reports it cannot draw enough power or steam. */
+    public static boolean isStuttering(TileEntity tile) {
+        Object meta = basicMeta(tile);
+        try {
+            return meta != null && Boolean.TRUE.equals(field(meta, "mStuttering"));
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    /**
+     * Sets the machine's programmed circuit with GregTech's own packet, the one its circuit selector sends. Returns
+     * false when GregTech is missing or the packet could not be built.
+     */
+    public static boolean setCircuit(TileEntity tile, int configuration) {
+        if (tile == null || !available() || !gregTechTile.isInstance(tile)) return false;
+        try {
+            ItemStack circuit = (ItemStack) Class.forName("gregtech.api.util.GTUtility")
+                .getMethod("getIntegratedCircuit", int.class)
+                .invoke(null, Integer.valueOf(configuration));
+            Object packet = Class.forName("gregtech.api.net.GTPacketSetConfigurationCircuit")
+                .getConstructor(gregTechTile, ItemStack.class)
+                .newInstance(tile, circuit);
+            Object network = Class.forName("gregtech.api.enums.GTValues")
+                .getField("NW")
+                .get(null);
+            for (Method method : network.getClass()
+                .getMethods()) {
+                if (method.getName()
+                    .equals("sendToServer") && method.getParameterTypes().length == 1) {
+                    method.invoke(network, packet);
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    /**
+     * The machine inventory index behind a GUI slot, or -1 for a slot that is not the machine's: the player's own
+     * slots in a ModularUI window are wrapped item handlers too.
+     */
+    public static int machineIndex(Slot slot) {
+        if (slotItemHandler == null || !slotItemHandler.isInstance(slot)) return -1;
+        try {
+            Object handler = invoke(slot, "getItemHandler");
+            if (handler == null || handler.getClass()
+                .getSimpleName()
+                .startsWith("Player")) return -1;
+            return slot.getSlotIndex();
+        } catch (Exception ex) {
+            return -1;
+        }
+    }
+
+    /** True when a GUI slot holds part of the player's own inventory. */
+    public static boolean isPlayerSlot(Slot slot, Object playerInventory) {
+        if (slot.inventory == playerInventory) return true;
+        if (slotItemHandler == null || !slotItemHandler.isInstance(slot)) return false;
+        try {
+            Object handler = invoke(slot, "getItemHandler");
+            return handler != null && handler.getClass()
+                .getSimpleName()
+                .startsWith("Player");
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private static Object basicMeta(TileEntity tile) {
+        if (tile == null || !available() || !gregTechTile.isInstance(tile)) return null;
+        try {
+            Object meta = invoke(tile, "getMetaTileEntity");
+            return basicMachine.isInstance(meta) ? meta : null;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private static void addMap(List<String> maps, Object map) throws Exception {
+        if (map == null) return;
+        Object name = map.getClass()
+            .getField("unlocalizedName")
+            .get(map);
+        if (name != null && !maps.contains(String.valueOf(name))) maps.add(String.valueOf(name));
+    }
+
+    private static Object invoke(Object target, String name) throws Exception {
+        Method method = target.getClass()
+            .getMethod(name);
+        return method.invoke(target);
+    }
+
+    private static Object field(Object target, String name) throws Exception {
+        for (Class<?> type = target.getClass(); type != null; type = type.getSuperclass()) {
+            try {
+                Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException ignored) {}
+        }
+        throw new NoSuchFieldException(name);
+    }
+}

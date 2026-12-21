@@ -17,6 +17,7 @@ const wire = {
 	item: "",
 	count: 1,
 	query: "",
+	command: "",
 	question: "",
 	summary: "Done",
 	error: "",
