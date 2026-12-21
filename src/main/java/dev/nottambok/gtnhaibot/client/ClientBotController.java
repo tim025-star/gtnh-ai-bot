@@ -118,6 +118,13 @@ public class ClientBotController {
     /** A loaded machine that has not started by then is unpowered, switched off, or knows another recipe. */
     private static final int MACHINE_START_TICKS = 100;
     private static final int MACHINE_SYNC_TICKS = 5;
+    /**
+     * Times a craft plans again because a chanced output, or a cleanroom that is not fully clean, made less than its
+     * average; each round only runs what the remaining shortfall needs, so this bounds what bad luck may use up.
+     */
+    private static final int MAX_CHANCE_ROUNDS = 3;
+    /** Making nothing at all is taken for the machine refusing the recipe, not bad luck, when it was this unlikely. */
+    private static final double UNLUCKY_ENOUGH = 0.01D;
     private static final int MACHINE_SCAN_INTERVAL_TICKS = 40;
     private static final int RECIPE_INDEX_CHECK_TICKS = 200;
     private static final int MAX_SNAPSHOT_MACHINES = 30;
@@ -204,6 +211,8 @@ public class ClientBotController {
     private List<FluidSource> fluidSources = Collections.emptyList();
     /** GregTech storage tanks near the player; what they hold is read from their GUI into {@link #machineTanks}. */
     private List<BlockPos> storageTanks = Collections.emptyList();
+    /** The inside of each running cleanroom near the player, by its controller. */
+    private Map<BlockPos, GregTechMachines.Cleanroom> cleanrooms = Collections.emptyMap();
     /** Whether a tile entity class is one of {@link #FLUID_SOURCE_CLASSES} or extends one. */
     private final Map<Class<?>, Boolean> fluidSourceClasses = new HashMap<Class<?>, Boolean>();
     private int machineScanCooldown;
@@ -574,12 +583,15 @@ public class ClientBotController {
         return out;
     }
 
-    /** For each recipe map, the highest EU/t a reachable machine the bot can operate accepts. */
-    /** The highest voltage among the usable machines of each recipe map, leaving out those a craft found unusable. */
-    private Map<String, Long> machineVoltage(Set<BlockPos> unusable) {
+    /**
+     * The highest voltage among the usable machines of each recipe map, leaving out those a craft found unusable, and
+     * when asked only those inside a running cleanroom.
+     */
+    private Map<String, Long> machineVoltage(Set<BlockPos> unusable, boolean inCleanroom) {
         Map<String, Long> voltage = new HashMap<String, Long>();
         for (GregTechMachines.Machine machine : machines) {
-            if (!machine.operable || unusable.contains(new BlockPos(machine.x, machine.y, machine.z))) continue;
+            if (!machine.operable || unusable.contains(new BlockPos(machine.x, machine.y, machine.z))
+                || inCleanroom && !inCleanroom(machine)) continue;
             for (String map : machine.recipeMaps) {
                 Long current = voltage.get(map);
                 if (current == null || current.longValue() < machine.voltage)
@@ -587,6 +599,12 @@ public class ClientBotController {
             }
         }
         return voltage;
+    }
+
+    private boolean inCleanroom(GregTechMachines.Machine machine) {
+        for (GregTechMachines.Cleanroom room : cleanrooms.values())
+            if (room.contains(machine.x, machine.y, machine.z)) return true;
+        return false;
     }
 
     private void scanNearbyMachines(Minecraft mc) {
@@ -603,12 +621,21 @@ public class ClientBotController {
         for (FluidSource source : fluidSources)
             if (!inScanArea(source.at.x, source.at.z, playerChunkX, playerChunkZ)) sources.add(source);
         for (BlockPos tank : storageTanks) if (!inScanArea(tank.x, tank.z, playerChunkX, playerChunkZ)) tanks.add(tank);
+        Map<BlockPos, GregTechMachines.Cleanroom> rooms = new HashMap<BlockPos, GregTechMachines.Cleanroom>();
+        for (Map.Entry<BlockPos, GregTechMachines.Cleanroom> room : cleanrooms.entrySet())
+            if (!inScanArea(room.getKey().x, room.getKey().z, playerChunkX, playerChunkZ))
+                rooms.put(room.getKey(), room.getValue());
         List loaded = mc.theWorld.loadedTileEntityList;
         for (int i = 0; i < loaded.size(); i++) {
             Object o = loaded.get(i);
             if (!(o instanceof TileEntity)) continue;
             TileEntity tile = (TileEntity) o;
             if (!inScanArea(tile.xCoord, tile.zCoord, playerChunkX, playerChunkZ)) continue;
+            GregTechMachines.Cleanroom room = GregTechMachines.cleanroom(tile);
+            if (room != null) {
+                rooms.put(new BlockPos(tile.xCoord, tile.yCoord, tile.zCoord), room);
+                continue;
+            }
             GregTechMachines.Machine machine = GregTechMachines.read(tile);
             if (machine != null) found.add(machine);
             else if (GregTechMachines.isStorageTank(tile))
@@ -621,6 +648,7 @@ public class ClientBotController {
         machines = Collections.unmodifiableList(found);
         fluidSources = sources;
         storageTanks = tanks;
+        cleanrooms = rooms;
     }
 
     private static boolean inScanArea(int x, int z, int playerChunkX, int playerChunkZ) {
@@ -633,6 +661,7 @@ public class ClientBotController {
         machines = Collections.emptyList();
         fluidSources = Collections.emptyList();
         storageTanks = Collections.emptyList();
+        cleanrooms = Collections.emptyMap();
         machineTanks.clear();
     }
 
@@ -1608,11 +1637,14 @@ public class ClientBotController {
             final StackKey target = StackKey.parse(task.itemQuery);
             final int count = task.targetCount;
             final ResourceLedger resources = resourceLedger(player, task.unusableMachines);
+            Set<BlockPos> cleanroomExcluded = new HashSet<BlockPos>(task.unusableMachines);
+            cleanroomExcluded.addAll(task.cleanroomRefused);
             final CraftPlanner.Context context = new CraftPlanner.Context(
                 furnaceFuels(player),
-                machineVoltage(task.unusableMachines),
+                machineVoltage(task.unusableMachines, false),
                 fluidSourceFluids(),
-                Hazards.protectedFromCarrying(player));
+                Hazards.protectedFromCarrying(player),
+                machineVoltage(cleanroomExcluded, true));
             final CraftPlanner planner = craftPlanner();
             task.pendingPlan = planningThread.submit(new Callable<CraftPlan>() {
 
@@ -1692,7 +1724,13 @@ public class ClientBotController {
                     + (task.unusableMachines.isEmpty() ? ""
                         : "; " + task.unusableMachines.size()
                             + " machines were left out because they output items automatically, were busy, or did not"
-                            + " run"));
+                            + " run")
+                    + (task.cleanroomRefused.isEmpty() ? ""
+                        : "; " + task.cleanroomRefused.size()
+                            + " machines inside cleanrooms did not run a cleanroom recipe (a cleanroom needs power and"
+                            + " time to get clean)")
+                    + (task.chanceRounds == 0 ? ""
+                        : "; chanced outputs made less than average " + task.chanceRounds + " times"));
         }
         if (!task.storageTanksSurveyed && usesFluid(plan)) {
             // A storage tank's fluid may make a cheaper plan, but the bot only reads a tank with its GUI open.
@@ -2693,6 +2731,10 @@ public class ClientBotController {
         task.rejectedRecipeCount++;
         if (task.rejectedRecipeCount > 8)
             return failCraft(player, task, "Too many recipes failed in the world; last: " + why);
+        return restartPlanning(mc, player, task, why);
+    }
+
+    private boolean restartPlanning(Minecraft mc, EntityClientPlayerMP player, ClientTask task, String why) {
         clearOpenCraftingGrid(mc, player);
         if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
         task.craftPlan = null;
@@ -2931,11 +2973,16 @@ public class ClientBotController {
             : mc.theWorld.getTileEntity(task.machine.x, task.machine.y, task.machine.z);
         if (tile == null || slots.isEmpty()) {
             if (task.machine == null || tile == null) {
+                Set<BlockPos> excluded = task.unusableMachines;
+                if (machine.needsCleanroom()) {
+                    excluded = new HashSet<BlockPos>(excluded);
+                    excluded.addAll(task.cleanroomRefused);
+                }
                 task.machine = chooseMachine(
                     player,
                     machine,
                     machine.getFluidAmount() * step.getCrafts(),
-                    task.unusableMachines,
+                    excluded,
                     canDrain(player, task));
                 task.phaseWaitTicks = 0;
                 task.machineOpenTicks = 0;
@@ -2951,11 +2998,21 @@ public class ClientBotController {
                     task.refusedMachines = 0;
                     return rejectRecipeAndReplan(mc, player, task, recipe, why);
                 }
+                // The cleanroom, not the recipe, is the likely reason machines inside one did not run it.
+                if (task.machine == null && machine.needsCleanroom() && !task.cleanroomRefused.isEmpty())
+                    return replanCraft(
+                        mc,
+                        player,
+                        task,
+                        "No machine inside a running cleanroom ran " + recipe.getOutput()
+                            + "; planning a route without them");
                 if (task.machine == null && task.unusableMachines.isEmpty()) return failCraft(
                     player,
                     task,
                     "No reachable " + machine.getRecipeMap()
-                        + " machine accepting "
+                        + " machine"
+                        + (machine.needsCleanroom() ? " inside a running cleanroom" : "")
+                        + " accepting "
                         + machine.getEuPerTick()
                         + " EU/t was found");
                 // The plan leaves out machines found unusable, so it takes another route if there is one.
@@ -3055,7 +3112,7 @@ public class ClientBotController {
         }
         if (containerSync.getRejections() > task.rejectionsBefore)
             return failMachine(mc, player, task, slots, layout, "The server rejected a transfer into the machine");
-        int expected = step.getCrafts() * recipe.getOutputCount();
+        int expected = recipe.expectedOutput(step.getCrafts());
         final FluidContainer into = recipe.getOutputContainer();
         if (into != null || player.inventory.getItemStack() != null) {
             // A fluid output is drawn into empty containers as it appears; anything else held is put down first, since
@@ -3167,13 +3224,40 @@ public class ClientBotController {
             return true;
         }
         ++task.machineStallTicks;
-        if (!active && produced == 0 && task.machineStallTicks > MACHINE_START_TICKS) {
-            // The client cannot see a machine's power or steam, but a machine that never starts, or stops without
-            // making anything, tells the same: use another.
+        if (!active && task.machineStallTicks > MACHINE_START_TICKS
+            && loaded
+            && recipe.isYieldUncertain()
+            && !consumedInputsLeft(slots, layout, task.machineInputs)) {
+            // Every input is used, so the machine ran all its crafts: falling short was bad luck, unless making nothing
+            // at all was too unlikely for that.
+            double nothing = Math
+                .pow(1.0D - (double) recipe.getOutputChance() / RecipeDefinition.CERTAIN, step.getCrafts());
+            if (produced > 0 || nothing >= UNLUCKY_ENOUGH)
+                return replanShortfall(mc, player, task, slots, layout, recipe, produced, expected);
             takeBackInputs(mc, player, slots, layout);
             player.closeScreen();
-            task.unusableMachines.add(task.machine);
-            task.refusedMachines++;
+            String why = "The machine at " + task.machine
+                + " made no "
+                + recipe.getOutput()
+                + " in "
+                + step.getCrafts()
+                + " runs";
+            if (machine.needsCleanroom()) task.cleanroomRefused.add(task.machine);
+            task.machine = null;
+            return machine.needsCleanroom() ? replanCraft(mc, player, task, why + "; its cleanroom is not clean yet")
+                : rejectRecipeAndReplan(mc, player, task, recipe, why + "; the server's recipe likely differs");
+        }
+        if (!active && produced == 0 && task.machineStallTicks > MACHINE_START_TICKS) {
+            // The client cannot see a machine's power or steam, but a machine that never starts, or stops without
+            // making anything, tells the same: use another. For a cleanroom recipe the cleanroom is the likely cause,
+            // so the machine stays usable for other recipes.
+            takeBackInputs(mc, player, slots, layout);
+            player.closeScreen();
+            if (machine.needsCleanroom()) task.cleanroomRefused.add(task.machine);
+            else {
+                task.unusableMachines.add(task.machine);
+                task.refusedMachines++;
+            }
             updateAction(
                 task,
                 "processing",
@@ -3190,6 +3274,48 @@ public class ClientBotController {
             : GregTechMachines.isStuttering(tile) ? "lacks power or steam"
                 : "stopped after " + produced + " of " + expected + " " + recipe.getOutput();
         return failMachine(mc, player, task, slots, layout, "The machine at " + task.machine + " " + reason);
+    }
+
+    /** Whether an input slot still holds an ingredient the recipe consumes; kept ones such as molds stay there. */
+    private static boolean consumedInputsLeft(Map<Integer, Slot> slots, GregTechMachines.Layout layout,
+        Map<IngredientRequirement, Integer> inputs) {
+        int index = layout.firstInput;
+        for (IngredientRequirement ingredient : inputs.keySet()) {
+            Slot slot = slots.get(Integer.valueOf(index++));
+            if (ingredient.isConsumed() && slot != null && slot.getStack() != null) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Plans again from the stock as it is when a machine ran all its crafts yet chance left the output short. Each
+     * round plans only the remaining shortfall, and the rounds are bounded so bad luck cannot use up the stock.
+     */
+    private boolean replanShortfall(Minecraft mc, EntityClientPlayerMP player, ClientTask task,
+        Map<Integer, Slot> slots, GregTechMachines.Layout layout, RecipeDefinition recipe, int produced, int expected) {
+        String made = "The machine at " + task.machine
+            + " made "
+            + produced
+            + " of "
+            + expected
+            + " "
+            + recipe.getOutput()
+            + (recipe.getOutputChance() < RecipeDefinition.CERTAIN
+                ? ", which it makes only " + recipe.getOutputChance() / 100.0 + "% of the time"
+                : " in a cleanroom that is not yet fully clean");
+        if (++task.chanceRounds > MAX_CHANCE_ROUNDS) return failMachine(
+            mc,
+            player,
+            task,
+            slots,
+            layout,
+            made + "; stopped after " + MAX_CHANCE_ROUNDS + " more rounds so the stock is not used up; craft again");
+        takeBackInputs(mc, player, slots, layout);
+        rememberTank(task.machine, player.openContainer);
+        task.machine = null;
+        task.unusableMachines.clear();
+        task.refusedMachines = 0;
+        return restartPlanning(mc, player, task, made + "; planning more runs");
     }
 
     /** Moves on from a machine or fluid-source step whose output is all made. */
@@ -3692,7 +3818,8 @@ public class ClientBotController {
         int bestTank = 0;
         for (GregTechMachines.Machine machine : machines) {
             if (!machine.operable || machine.voltage < recipe.getEuPerTick()
-                || !machine.recipeMaps.contains(recipe.getRecipeMap())) continue;
+                || !machine.recipeMaps.contains(recipe.getRecipeMap())
+                || recipe.needsCleanroom() && !inCleanroom(machine)) continue;
             if (excluded.contains(new BlockPos(machine.x, machine.y, machine.z))) continue;
             int tank = tankRank(
                 machineTanks.get(new BlockPos(machine.x, machine.y, machine.z)),
@@ -4889,6 +5016,10 @@ public class ClientBotController {
         private int collectedCount;
         private BlockPos machine;
         private final Set<BlockPos> unusableMachines = new HashSet<BlockPos>();
+        /** Machines in a cleanroom that did not run a cleanroom recipe; left out of cleanroom recipes for the task. */
+        private final Set<BlockPos> cleanroomRefused = new HashSet<BlockPos>();
+        /** Rounds planned again because chance left a machine step short. */
+        private int chanceRounds;
         private Map<IngredientRequirement, Integer> machineInputs;
         private long machineProgress;
         private int machineStallTicks;

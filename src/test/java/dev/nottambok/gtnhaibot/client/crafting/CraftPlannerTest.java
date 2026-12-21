@@ -399,6 +399,105 @@ class CraftPlannerTest {
     }
 
     @Test
+    void plansAChancedOutputByItsAverageYieldButPrefersASureRecipe() {
+        StackKey dust = key("test:dust");
+        StackKey nugget = key("test:nugget");
+        StackKey tiny = key("test:tiny_dust");
+        RecipeDefinition centrifuge = new RecipeDefinition(
+            "centrifuge",
+            "test",
+            RecipeStation.GREGTECH,
+            "gt.recipe.centrifuge",
+            tiny,
+            1,
+            Arrays.asList(ingredient(dust, 1)),
+            1,
+            1,
+            false,
+            true,
+            new MachineRecipe("gt.recipe.centrifuge", 5, 100, MachineRecipe.NO_CIRCUIT),
+            null,
+            false,
+            2500);
+        RecipeCatalog chancedOnly = new RecipeCatalog();
+        chancedOnly.add(centrifuge);
+        RecipeCatalog both = new RecipeCatalog();
+        both.add(centrifuge);
+        // Draining the whole nugget stock costs more than eight runs of plentiful dust, yet the sure recipe wins.
+        both.add(recipe("sure", tiny, 1, ingredient(nugget, 32)));
+        Map<StackKey, Integer> chests = stock(dust, 64);
+        chests.put(nugget, Integer.valueOf(64));
+        Map<String, Long> lv = new HashMap<String, Long>();
+        lv.put("gt.recipe.centrifuge", Long.valueOf(32L));
+        CraftPlanner.Context context = new CraftPlanner.Context(new ArrayList<CraftPlanner.Fuel>(), lv);
+
+        CraftPlan chanced = planner(chancedOnly).plan(tiny, 2, new ResourceLedger(emptyStock(), chests), context);
+        CraftPlan sure = planner(both).plan(tiny, 2, new ResourceLedger(emptyStock(), chests), context);
+
+        // A quarter chance makes two on average in eight runs.
+        assertTrue(chanced.isFeasible());
+        assertEquals(
+            8,
+            chanced.getSteps()
+                .get(0)
+                .getCrafts());
+        assertTrue(sure.isFeasible());
+        assertEquals(
+            "sure",
+            sure.getSteps()
+                .get(0)
+                .getRecipe()
+                .getId());
+    }
+
+    @Test
+    void cleanroomRecipesNeedAMachineInsideARunningCleanroom() {
+        StackKey wafer = key("test:wafer");
+        StackKey chip = key("test:chip");
+        RecipeCatalog catalog = new RecipeCatalog();
+        catalog.add(
+            new RecipeDefinition(
+                "chip",
+                "test",
+                RecipeStation.GREGTECH,
+                "gt.recipe.laserengraver",
+                chip,
+                1,
+                Arrays.asList(ingredient(wafer, 1)),
+                1,
+                1,
+                false,
+                true,
+                new MachineRecipe(
+                    "gt.recipe.laserengraver",
+                    120,
+                    100,
+                    MachineRecipe.NO_CIRCUIT,
+                    null,
+                    0,
+                    null,
+                    0,
+                    true)));
+        ResourceLedger resources = new ResourceLedger(stock(wafer, 1), emptyStock());
+        Map<String, Long> mv = new HashMap<String, Long>();
+        mv.put("gt.recipe.laserengraver", Long.valueOf(128L));
+        List<CraftPlanner.Fuel> noFuel = new ArrayList<CraftPlanner.Fuel>();
+        java.util.Set<String> noSources = Collections.<String>emptySet();
+        Map<String, Long> noCleanroom = new HashMap<String, Long>();
+
+        CraftPlan outside = planner(catalog)
+            .plan(chip, 1, resources, new CraftPlanner.Context(noFuel, mv, noSources, false, noCleanroom));
+        CraftPlan inside = planner(catalog)
+            .plan(chip, 1, resources, new CraftPlanner.Context(noFuel, noCleanroom, noSources, false, mv));
+
+        assertFalse(outside.isFeasible());
+        assertTrue(
+            outside.getFailure()
+                .contains("inside a running cleanroom"));
+        assertTrue(inside.isFeasible());
+    }
+
+    @Test
     void choosesTheRecipeWhoseIngredientIsStockedInQuantity() {
         StackKey scarce = key("test:scarce");
         StackKey plentiful = key("test:plentiful");

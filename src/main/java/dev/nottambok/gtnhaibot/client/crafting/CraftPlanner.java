@@ -25,6 +25,11 @@ public final class CraftPlanner {
     private static final double MISSING = 1.0E9D;
     /** Cost of a machine recipe no reachable machine runs: only a greedy plan with no other route takes it. */
     private static final double MACHINE_GAP = 1.0E4D;
+    /**
+     * Cost of relying on a chanced output: a route that may fall short ranks after every sure route the stock can
+     * supply, yet before one that lacks something.
+     */
+    private static final double CHANCED = 1.0E6D;
     /** Fuel cost of one smelt when no fuel is known. */
     private static final double UNKNOWN_FUEL = 0.25D;
     private static final int MAX_REPORTED_DEBTS = 5;
@@ -34,6 +39,7 @@ public final class CraftPlanner {
 
         private final List<Fuel> fuels;
         private final Map<String, Long> machineVoltage;
+        private final Map<String, Long> cleanroomVoltage;
         private final Set<String> fluidSources;
         private final boolean hazardProof;
 
@@ -55,10 +61,17 @@ public final class CraftPlanner {
          */
         public Context(List<Fuel> fuels, Map<String, Long> machineVoltage, Set<String> fluidSources,
             boolean hazardProof) {
+            this(fuels, machineVoltage, fluidSources, hazardProof, Collections.<String, Long>emptyMap());
+        }
+
+        /** @param cleanroomVoltage like machineVoltage, for the machines inside a running cleanroom */
+        public Context(List<Fuel> fuels, Map<String, Long> machineVoltage, Set<String> fluidSources,
+            boolean hazardProof, Map<String, Long> cleanroomVoltage) {
             this.fuels = fuels;
             this.machineVoltage = machineVoltage;
             this.fluidSources = fluidSources;
             this.hazardProof = hazardProof;
+            this.cleanroomVoltage = cleanroomVoltage;
         }
     }
 
@@ -224,7 +237,7 @@ public final class CraftPlanner {
                 }
             }
             if (failure == null) {
-                branch.ledger.addInventory(recipe.getOutput(), recipe.getOutputCount() * candidate.crafts);
+                branch.ledger.addInventory(recipe.getOutput(), recipe.expectedOutput(candidate.crafts));
                 branch.steps.add(new CraftPlan.Step(recipe, candidate.crafts, fuel));
                 search.replaceWith(branch);
                 return null;
@@ -265,7 +278,8 @@ public final class CraftPlanner {
             return budget.context.fluidSources.contains(recipe.getStationId());
         MachineRecipe machine = recipe.getMachine();
         if (machine == null) return true;
-        Long voltage = budget.context.machineVoltage.get(machine.getRecipeMap());
+        Long voltage = (machine.needsCleanroom() ? budget.context.cleanroomVoltage : budget.context.machineVoltage)
+            .get(machine.getRecipeMap());
         return voltage != null && voltage.longValue() >= machine.getEuPerTick();
     }
 
@@ -287,7 +301,12 @@ public final class CraftPlanner {
             return "the only recipes need several fluids, make several, need special conditions, or need a station"
                 + " the bot cannot run, such as "
                 + recipe.getStationId();
-        return "no reachable " + machine.getRecipeMap() + " machine accepting " + machine.getEuPerTick() + " EU/t";
+        return "no reachable " + machine.getRecipeMap()
+            + " machine"
+            + (machine.needsCleanroom() ? " inside a running cleanroom" : "")
+            + " accepting "
+            + machine.getEuPerTick()
+            + " EU/t";
     }
 
     /** The target's recipes the pass may take, best score first; equally good recipes keep the catalog's order. */
@@ -312,8 +331,9 @@ public final class CraftPlanner {
      */
     private static Candidate score(RecipeDefinition recipe, int amount, Search search) {
         Budget budget = search.budget;
-        int crafts = (amount + recipe.getOutputCount() - 1) / recipe.getOutputCount();
+        int crafts = recipe.craftsFor(amount);
         double score = crafts * budget.craftCost(recipe);
+        if (recipe.getOutputChance() < RecipeDefinition.CERTAIN) score += CHANCED;
         IngredientRequirement lacking = null;
         // A machine gap is costed by its penalty alone; its ingredients were never explored.
         if (runnable(recipe, budget)) for (IngredientRequirement ingredient : budget.ingredients(recipe)) {
@@ -407,7 +427,7 @@ public final class CraftPlanner {
             if (cheapest == UNREACHABLE) return UNREACHABLE;
             total += cheapest * ingredient.getCount();
         }
-        return total / recipe.getOutputCount();
+        return total * RecipeDefinition.CERTAIN / ((double) recipe.getOutputCount() * recipe.getOutputChance());
     }
 
     private Failure satisfyRecipe(RecipeDefinition recipe, int crafts, Search search, Set<String> visiting, int depth) {
