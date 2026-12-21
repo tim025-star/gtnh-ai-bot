@@ -247,6 +247,15 @@ public final class GregTechMachines {
         return false;
     }
 
+    /** Whether a GregTech block has a cover on any side; unknown counts as covered, so a line is never disturbed. */
+    static boolean hasCoverQuietly(TileEntity tile) {
+        try {
+            return hasCover(tile);
+        } catch (Exception ex) {
+            return true;
+        }
+    }
+
     /**
      * Empties the programmed-circuit slot of the machine GUI that is open, as a shift-right-click on its ghost slot
      * does. A circuit left from someone else's work could otherwise select a different recipe for the same inputs.
@@ -291,7 +300,7 @@ public final class GregTechMachines {
     }
 
     /** The open ModularUI GUI's widgets that sync with the server; empty for any other container. */
-    private static List<Object> syncedWidgets(Container container) {
+    static List<Object> syncedWidgets(Container container) {
         final List<Object> widgets = new ArrayList<Object>();
         try {
             Object context = container.getClass()
@@ -363,6 +372,12 @@ public final class GregTechMachines {
     /** The machine's output tank: a real slot that can only be drained. */
     public static FluidSlot fluidOutput(Container container) {
         return fluidSlots(container)[1];
+    }
+
+    /** The one tank a bus or hatch GUI shows, which a click pours into or draws from, or null. */
+    public static FluidSlot tank(Container container) {
+        FluidSlot[] tanks = fluidSlots(container);
+        return tanks[0] != null ? tanks[0] : tanks[1];
     }
 
     /** The input and output tank slots of the open GUI, either null when it shows none, found in one pass. */

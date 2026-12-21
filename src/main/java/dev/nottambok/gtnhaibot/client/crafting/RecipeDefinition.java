@@ -149,16 +149,19 @@ public final class RecipeDefinition {
     }
 
     /**
-     * What the planner must supply for one craft: the combined ingredients and, for a machine recipe with a fluid
-     * input, that fluid from the machine's own tank or poured from cells.
+     * What the planner must supply for one craft: the combined ingredients and, for a machine recipe, each fluid
+     * input poured from cells or, for a basic machine, already in that machine's own tank. Fluid in a basic
+     * machine's tank cannot reach the hatches a recipe that needs a multiblock is poured into.
      */
     public List<IngredientRequirement> getRequirements() {
         List<IngredientRequirement> requirements = getCombinedIngredients();
-        String fluid = machine == null ? null : machine.getFluidInput();
-        if (fluid != null) requirements.add(
+        if (machine != null) for (MachineRecipe.Fluid fluid : machine.getFluidInputs()) requirements.add(
             new IngredientRequirement(
-                Arrays.asList(Fluids.inTank(machine.getRecipeMap(), fluid), Fluids.bulk(fluid)),
-                machine.getFluidAmount(),
+                machine.fitsBasicMachine()
+                    ? Arrays
+                        .asList(Fluids.inTank(machine.getRecipeMap(), fluid.getName()), Fluids.bulk(fluid.getName()))
+                    : Arrays.asList(Fluids.bulk(fluid.getName())),
+                fluid.getAmount(),
                 true));
         // The fluid output is drawn into empty containers, which become the filled output.
         if (outputContainer != null)
