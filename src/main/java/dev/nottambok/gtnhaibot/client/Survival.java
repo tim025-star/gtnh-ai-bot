@@ -7,10 +7,14 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityList;
 import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.IRangedAttackMob;
+import net.minecraft.entity.monster.EntityBlaze;
+import net.minecraft.entity.monster.EntityGhast;
 import net.minecraft.entity.monster.IMob;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.item.EnumAction;
@@ -30,6 +34,11 @@ final class Survival {
     static final int AUTO_EAT_FOOD_LEVEL = 14;
     /** Leave the server when a hostile mob is this close... */
     static final double DANGER_RADIUS = 5.0D;
+    /**
+     * ...or is this close, can see the player, and either shoots or the player is being hurt. Skeletons, including the
+     * Special Mobs gatling skeleton that shot a bot dead, shoot from up to 15 blocks.
+     */
+    static final double SIGHT_DANGER_RADIUS = 16.0D;
     /** ...or when health falls to this many half-hearts, or to {@link #DANGER_HEALTH_SHARE} of a larger maximum. */
     static final float DANGER_HEALTH = 6.0F;
     static final float DANGER_HEALTH_SHARE = 0.3F;
@@ -167,24 +176,49 @@ final class Survival {
     }
 
     /** Why staying connected is unsafe for an unattended bot, or null if it is safe. */
-    static String danger(EntityPlayer player, World world) {
+    static String danger(final EntityPlayer player, World world) {
         // Health mods raise the maximum, and a fixed threshold would then react far too late.
         if (player.getHealth() <= Math.max(DANGER_HEALTH, player.getMaxHealth() * DANGER_HEALTH_SHARE))
             return "health fell to " + Math.round(player.getHealth()) + "/" + Math.round(player.getMaxHealth());
-        Entity closest = null;
-        double closestSq = DANGER_RADIUS * DANGER_RADIUS;
+        // The client marks its player hurt for half a second whenever its health drops.
+        boolean hurt = player.hurtTime > 0;
+        String reason = null;
+        double closestSq = SIGHT_DANGER_RADIUS * SIGHT_DANGER_RADIUS;
         for (Object o : world.loadedEntityList) {
             if (!(o instanceof IMob) || !(o instanceof EntityLivingBase)) continue;
-            EntityLivingBase mob = (EntityLivingBase) o;
+            final EntityLivingBase mob = (EntityLivingBase) o;
             if (mob.isDead || mob.getHealth() <= 0F) continue;
             double distanceSq = mob.getDistanceSqToEntity(player);
-            if (distanceSq <= closestSq) {
-                closest = mob;
-                closestSq = distanceSq;
-            }
+            if (distanceSq > closestSq) continue;
+            String threat = threat(name(mob), Math.sqrt(distanceSq), shoots(mob), hurt, new BooleanSupplier() {
+
+                @Override
+                public boolean getAsBoolean() {
+                    return mob.canEntityBeSeen(player);
+                }
+            });
+            if (threat == null) continue;
+            reason = threat;
+            closestSq = distanceSq;
         }
-        if (closest == null) return null;
-        return name(closest) + " came within " + Math.round(Math.sqrt(closestSq)) + " blocks";
+        return reason;
+    }
+
+    /**
+     * Why a hostile mob this far away makes staying unsafe, or null. Beyond {@link #DANGER_RADIUS} it must see the
+     * player, so a skeleton behind a wall is no reason to leave; the sight line is traced only when it decides.
+     */
+    static String threat(String mob, double distance, boolean shoots, boolean playerHurt, BooleanSupplier seesPlayer) {
+        long blocks = Math.round(distance);
+        if (distance <= DANGER_RADIUS) return mob + " came within " + blocks + " blocks";
+        if (distance > SIGHT_DANGER_RADIUS || !shoots && !playerHurt || !seesPlayer.getAsBoolean()) return null;
+        return shoots ? mob + " could shoot from " + blocks + " blocks away"
+            : "hurt while " + mob + " watched from " + blocks + " blocks away";
+    }
+
+    /** Skeletons, witches, withers, and modded mobs that share their ranged attack, plus blazes and ghasts. */
+    private static boolean shoots(Entity mob) {
+        return mob instanceof IRangedAttackMob || mob instanceof EntityBlaze || mob instanceof EntityGhast;
     }
 
     static JsonArray hostilesJson(final EntityPlayer player, World world) {

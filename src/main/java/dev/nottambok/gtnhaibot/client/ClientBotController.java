@@ -179,6 +179,8 @@ public class ClientBotController {
     private static final long COMPANION_IDLE_MS = 60000L;
     /** How long without keyboard or mouse input before a bot the companion has used counts as unattended. */
     private static final long HUMAN_IDLE_MS = 60000L;
+    /** How long a dead bot shows the death screen, so a person back at the keyboard can claim it, before respawning. */
+    private static final long RESPAWN_DELAY_MS = 5000L;
     private static final String COLD_CHUNK_CACHE_FILE = "config/gtnh-ai-bot-chunk-cold-cache.tsv";
     private static final int COLD_CHUNK_CACHE_SAVE_INTERVAL_TICKS = 200;
     private static final int MAX_COLD_CONTEXT_LINES = 40;
@@ -221,8 +223,13 @@ public class ClientBotController {
     private volatile boolean companionUsed;
     /** When a person last pressed a key or used the mouse in this client. */
     private long lastHumanInputMs;
-    /** The last safety disconnect, kept for the companion until it sends an action while connected again. */
+    /** The last safety disconnect or death, kept for the companion until it sends an action while connected again. */
     private volatile JsonObject lastInterruption;
+    /** A safety disconnect is under way; cleared once the world is gone. */
+    private boolean leaving;
+    /** When the player was first seen dead, or 0 while it lives. */
+    private long diedAtMs;
+    private boolean respawnRequested;
     /** Whether the last client tick ran in a world. */
     private boolean inWorld;
     private int autoEatCooldown;
@@ -1387,17 +1394,13 @@ public class ClientBotController {
                 storage.saveIfDirty();
                 storageServer = null;
             }
-            synchronized (this) {
-                JsonObject interruption = lastInterruption;
-                String reason = interruption == null ? "Minecraft world disconnected"
+            leaving = false;
+            diedAtMs = 0L;
+            JsonObject interruption = lastInterruption;
+            abandonTasks(
+                interruption == null ? "Minecraft world disconnected"
                     : "Disconnected for safety: " + interruption.get("reason")
-                        .getAsString();
-                for (ClientTask pending : tasks) {
-                    TrackedAction action = trackedAction(pending);
-                    if (action != null) action.fail(reason);
-                }
-                stopAll();
-            }
+                        .getAsString());
             return;
         }
         if (--recipeIndexCheckCooldown <= 0) {
@@ -1407,8 +1410,17 @@ public class ClientBotController {
         tickBlockCache(mc);
         tickChestCache(mc);
         pollHumanInput();
-        if (!mc.playerController.isInCreativeMode()
-            && unattended(companionInControl(), companionUsed, System.currentTimeMillis() - lastHumanInputMs)) {
+        boolean unattended = unattended(
+            companionInControl(),
+            companionUsed,
+            System.currentTimeMillis() - lastHumanInputMs);
+        // Checked first: the danger rules would read a dead player's health as a reason to leave instead of respawning.
+        if (mc.thePlayer.getHealth() <= 0F) {
+            tickDead(mc, unattended);
+            return;
+        }
+        diedAtMs = 0L;
+        if (!mc.playerController.isInCreativeMode() && unattended) {
             String danger = Survival.danger(mc.thePlayer, mc.theWorld);
             if (danger != null) {
                 disconnectForSafety(mc, danger);
@@ -2357,24 +2369,14 @@ public class ClientBotController {
     }
 
     /**
-     * An unattended bot cannot fight, so it leaves when a hostile mob gets close or health runs low. What happened is
-     * kept for the companion, which sees it in the snapshot (also after the player reconnects) and in the failed
-     * actions. The bot never reconnects by itself.
+     * An unattended bot cannot fight, so it leaves when a hostile mob gets close or shoots, or health runs low. What
+     * happened is kept for the companion, which sees it in the snapshot (also after the player reconnects) and in the
+     * failed actions. The bot never reconnects by itself.
      */
     private void disconnectForSafety(final Minecraft mc, String reason) {
-        if (lastInterruption != null) return;
-        JsonObject interruption = new JsonObject();
-        interruption.addProperty("reason", reason);
-        interruption.addProperty("time", System.currentTimeMillis());
-        interruption.addProperty("x", MathHelper.floor_double(mc.thePlayer.posX));
-        interruption.addProperty("y", MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D));
-        interruption.addProperty("z", MathHelper.floor_double(mc.thePlayer.posZ));
-        interruption.addProperty("dimension", mc.theWorld.provider.dimensionId);
-        synchronized (this) {
-            ClientTask active = tasks.peek();
-            if (active != null && active.actionId != null) interruption.addProperty("actionId", active.actionId);
-        }
-        lastInterruption = interruption;
+        if (leaving) return;
+        leaving = true;
+        lastInterruption = interruption(mc, reason);
         lastCompanionActionMs = 0L;
         System.out.println("[GTNH AI Bot] Disconnecting for safety: " + reason);
         // Leave between ticks, as the pause menu does, so other mods never see the world vanish mid-tick.
@@ -2388,6 +2390,70 @@ public class ClientBotController {
                 mc.displayGuiScreen(new GuiMainMenu());
             }
         });
+    }
+
+    /**
+     * Records the death for the companion and fails the queued actions; the companion can walk the bot back to the
+     * death spot, where GTNH's graves keep its items. An unattended bot then respawns, as the death screen's button
+     * does, unless someone used the game since it died. Hardcore worlds are left alone: respawning there deletes a
+     * single-player world and bans the player from a server.
+     */
+    private void tickDead(Minecraft mc, boolean unattended) {
+        long now = System.currentTimeMillis();
+        if (diedAtMs == 0L) {
+            diedAtMs = now;
+            respawnRequested = false;
+            String cause = chatLog.takeDeathOf(mc.thePlayer.getCommandSenderName());
+            String reason = cause == null ? "the player died" : cause;
+            JsonObject death = interruption(mc, reason);
+            death.addProperty("died", true);
+            lastInterruption = death;
+            String message = "Died at " + death.get("x")
+                + " "
+                + death.get("y")
+                + " "
+                + death.get("z")
+                + " in dimension "
+                + death.get("dimension")
+                + ": "
+                + reason;
+            System.out.println("[GTNH AI Bot] " + message);
+            abandonTasks(message);
+        }
+        if (respawnRequested || !unattended
+            || now - diedAtMs < RESPAWN_DELAY_MS
+            || lastHumanInputMs > diedAtMs
+            || mc.theWorld.getWorldInfo()
+                .isHardcoreModeEnabled())
+            return;
+        respawnRequested = true;
+        mc.thePlayer.respawnPlayer();
+        mc.displayGuiScreen(null);
+    }
+
+    /** Where and when the bot was interrupted, and the action it was running. */
+    private JsonObject interruption(Minecraft mc, String reason) {
+        JsonObject interruption = new JsonObject();
+        interruption.addProperty("reason", reason);
+        interruption.addProperty("time", System.currentTimeMillis());
+        interruption.addProperty("x", MathHelper.floor_double(mc.thePlayer.posX));
+        interruption.addProperty("y", MathHelper.floor_double(PlayerNavigator.feetY(mc.thePlayer) + 0.01D));
+        interruption.addProperty("z", MathHelper.floor_double(mc.thePlayer.posZ));
+        interruption.addProperty("dimension", mc.theWorld.provider.dimensionId);
+        synchronized (this) {
+            ClientTask active = tasks.peek();
+            if (active != null && active.actionId != null) interruption.addProperty("actionId", active.actionId);
+        }
+        return interruption;
+    }
+
+    /** Fails every queued action with the reason, then clears the queue. */
+    private synchronized void abandonTasks(String reason) {
+        for (ClientTask pending : tasks) {
+            TrackedAction action = trackedAction(pending);
+            if (action != null) action.fail(reason);
+        }
+        stopAll();
     }
 
     /**
