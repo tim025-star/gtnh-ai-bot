@@ -5,6 +5,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 
 import net.minecraft.inventory.Container;
@@ -54,13 +55,37 @@ public final class GregTechMultiblocks {
         public final boolean active;
         /** Why the bot must leave it alone, worded to follow its name, or null when it may use it. */
         public final String problem;
+        /** What its structure check found wrong; kept between checks, unlike its running and switched-on state. */
+        private final String structureProblem;
+        private final boolean working;
 
         Multiblock(TileEntity tile, String name, List<String> recipeMaps, long euPerTick, int heat,
             List<Hatch> inputBuses, List<Hatch> inputHatches, List<Hatch> outputBuses, List<Hatch> outputHatches,
-            int fluidOutputs, boolean active, String problem) {
-            this.x = tile.xCoord;
-            this.y = tile.yCoord;
-            this.z = tile.zCoord;
+            int fluidOutputs, boolean active, boolean working, String structureProblem) {
+            this(
+                tile.xCoord,
+                tile.yCoord,
+                tile.zCoord,
+                name,
+                recipeMaps,
+                euPerTick,
+                heat,
+                inputBuses,
+                inputHatches,
+                outputBuses,
+                outputHatches,
+                fluidOutputs,
+                active,
+                working,
+                structureProblem);
+        }
+
+        private Multiblock(int x, int y, int z, String name, List<String> recipeMaps, long euPerTick, int heat,
+            List<Hatch> inputBuses, List<Hatch> inputHatches, List<Hatch> outputBuses, List<Hatch> outputHatches,
+            int fluidOutputs, boolean active, boolean working, String structureProblem) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
             this.name = name;
             this.recipeMaps = recipeMaps;
             this.recipeMap = recipeMaps.size() == 1 ? recipeMaps.get(0) : null;
@@ -72,7 +97,9 @@ public final class GregTechMultiblocks {
             this.outputHatches = outputHatches;
             this.fluidOutputs = fluidOutputs;
             this.active = active;
-            this.problem = problem;
+            this.structureProblem = structureProblem;
+            this.working = working;
+            this.problem = structureProblem != null ? structureProblem : working ? null : "is switched off";
         }
 
         /** Item slots of its largest input bus, 0 without one. */
@@ -168,12 +195,24 @@ public final class GregTechMultiblocks {
                 none,
                 0,
                 active,
+                working,
                 "has a structure the bot cannot check");
         }
-        if (structure == null)
-            return new Multiblock(tile, name, maps, 0L, -1, none, none, none, none, 0, active, "is not formed");
+        if (structure == null) return new Multiblock(
+            tile,
+            name,
+            maps,
+            0L,
+            -1,
+            none,
+            none,
+            none,
+            none,
+            0,
+            active,
+            working,
+            "is not formed");
         List<String> problems = new ArrayList<String>();
-        if (!working) problems.add("is switched off");
         if (maps.size() > 1) problems.add("switches between several recipe maps");
         if (GregTechMachines.hasCoverQuietly(tile)) problems.add("has covers, so it belongs to an automated line");
         try {
@@ -206,7 +245,10 @@ public final class GregTechMultiblocks {
                     problems.add("has a blocked muffler hatch at " + at.xCoord + "," + at.yCoord + "," + at.zCoord);
             }
             long voltage = ((Number) invoke(structure, "getAverageInputVoltage")).longValue();
-            long amperes = ((Number) invoke(structure, "getMaxInputAmps")).longValue();
+            // As MTEMultiBlockBase.setProcessingLogicPower: one plain energy hatch gives a recipe one amp.
+            List<?> exotic = optionalList(structure, "mExoticEnergyHatches");
+            long amperes = list(structure, "mEnergyHatches").size() == 1 && (exotic == null || exotic.isEmpty()) ? 1L
+                : ((Number) invoke(structure, "getMaxInputAmps")).longValue();
             Object heat = optionalField(structure, "mHeatingCapacity");
             return new Multiblock(
                 tile,
@@ -220,6 +262,7 @@ public final class GregTechMultiblocks {
                 Collections.unmodifiableList(outputHatches),
                 fluidOutputs,
                 active,
+                working,
                 problems.isEmpty() ? null : problems.get(0));
         } catch (Exception ex) {
             return new Multiblock(
@@ -234,8 +277,38 @@ public final class GregTechMultiblocks {
                 none,
                 0,
                 active,
+                working,
                 "has a structure the bot cannot check");
         }
+    }
+
+    /**
+     * The known multiblock with whether it runs and is switched on read again from its tile; the structure check is
+     * too costly to repeat every scan, but the bot itself switches controllers off for a while.
+     */
+    public static Multiblock refresh(Multiblock known, TileEntity tile) {
+        boolean active = known.active;
+        boolean working = known.working;
+        try {
+            active = Boolean.TRUE.equals(invoke(tile, "isActive"));
+            working = !Boolean.FALSE.equals(invoke(tile, "isAllowedToWork"));
+        } catch (Exception ignored) {}
+        return new Multiblock(
+            known.x,
+            known.y,
+            known.z,
+            known.name,
+            known.recipeMaps,
+            known.euPerTick,
+            known.heat,
+            known.inputBuses,
+            known.inputHatches,
+            known.outputBuses,
+            known.outputHatches,
+            known.fluidOutputs,
+            active,
+            working,
+            known.structureProblem);
     }
 
     /**
@@ -253,10 +326,52 @@ public final class GregTechMultiblocks {
         Object facing = optionalField(meta, "mExtendedFacing");
         if (facing != null) setField(copy, "mExtendedFacing", facing);
         ItemStack[] inventory = (ItemStack[]) field(meta, "mInventory");
-        Object formed = copy.getClass()
-            .getMethod("checkMachine", gregTechTile, ItemStack.class)
-            .invoke(copy, tile, inventory.length > 1 ? inventory[1] : null);
-        return Boolean.TRUE.equals(formed) ? copy : null;
+        try {
+            Object formed = copy.getClass()
+                .getMethod("checkMachine", gregTechTile, ItemStack.class)
+                .invoke(copy, tile, inventory.length > 1 ? inventory[1] : null);
+            return Boolean.TRUE.equals(formed) ? copy : null;
+        } finally {
+            forgetCopy(copy);
+        }
+    }
+
+    /**
+     * A maintenance drone downlink in the structure registers the controller that checks it, so the copy is taken out
+     * again: every check would otherwise leave one behind in the client's downlink.
+     */
+    private static void forgetCopy(Object copy) {
+        try {
+            for (Object hatch : list(copy, "mMaintenanceHatches")) {
+                Object machines = optionalField(hatch, "machines");
+                if (!(machines instanceof Collection)) continue;
+                ((Collection<?>) machines).remove(copy);
+                Object connections = optionalField(hatch, "connections");
+                List<Object> removed = new ArrayList<Object>();
+                if (connections instanceof Collection)
+                    for (Iterator<?> it = ((Collection<?>) connections).iterator(); it.hasNext();) {
+                        Object connection = it.next();
+                        if (!refersTo(connection, copy)) continue;
+                        removed.add(connection);
+                        it.remove();
+                    }
+                Object center = optionalField(hatch, "center");
+                Object centerConnections = center == null || removed.isEmpty() ? null
+                    : invoke(center, "getConnectionList");
+                if (centerConnections instanceof Collection) ((Collection<?>) centerConnections).removeAll(removed);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    /** Whether one of the object's own fields holds the target. */
+    private static boolean refersTo(Object holder, Object target) throws IllegalAccessException {
+        for (Class<?> type = holder.getClass(); type != null; type = type.getSuperclass())
+            for (Field field : type.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                field.setAccessible(true);
+                if (field.get(holder) == target) return true;
+            }
+        return false;
     }
 
     private static List<Hatch> hatches(Object structure, String listName, String className, List<String> problems)
@@ -303,6 +418,21 @@ public final class GregTechMultiblocks {
                 if (Boolean.FALSE.equals(field(meta, problem[0]))) tools.append(tools.length() == 0 ? "" : ", ")
                     .append(problem[1]);
             return tools.length() == 0 ? null : "needs maintenance (" + tools + ")";
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /**
+     * The kind of the controller's last recipe search result, as its open GUI shows it, such as no_recipe or
+     * insufficient_power, or null.
+     */
+    public static String recipeResultId(TileEntity tile) {
+        Object meta = controller(tile);
+        try {
+            Object result = meta == null ? null : field(meta, "checkRecipeResult");
+            Object id = result == null ? null : invoke(result, "getID");
+            return id == null ? null : String.valueOf(id);
         } catch (Exception ex) {
             return null;
         }

@@ -130,13 +130,17 @@ public class ClientBotController {
     private static final int MACHINE_SCAN_INTERVAL_TICKS = 40;
     /** Machine scans between two structure checks of a known multiblock, which walk its whole structure. */
     private static final int MULTIBLOCK_RECHECK_SCANS = 15;
+    /** The most known multiblocks whose structure one scan checks again, so no tick checks them all. */
+    private static final int MULTIBLOCK_RECHECKS_PER_SCAN = 2;
     /** A controller GUI syncs formed state, maintenance, and the last recipe search over its first ticks. */
     private static final int MULTIBLOCK_SYNC_TICKS = 10;
     /** An idle multiblock looks for a recipe only every 100 ticks, unless it was just switched on. */
     private static final int MULTIBLOCK_START_TICKS = 300;
     /** Idle this long after running, a multiblock has nothing left it can run. */
     private static final int MULTIBLOCK_IDLE_TICKS = 120;
-    private static final int MULTIBLOCK_POWER_TICKS = 100;
+    /** Ticks between clicking a controller's power button and reopening its GUI to read what the server did. */
+    private static final int MULTIBLOCK_SWITCH_TICKS = 10;
+    private static final int SWITCH_START = 0, SWITCH_READ = 1, SWITCH_CLICKED = 2, SWITCH_REREAD = 3;
     private static final int RECIPE_INDEX_CHECK_TICKS = 200;
     private static final int MAX_SNAPSHOT_MACHINES = 30;
     private static final int PLAN_MAX_NODES = 400000;
@@ -221,11 +225,13 @@ public class ClientBotController {
     /** The multiblock controllers among {@link #machines}, with what their structure check found. */
     private volatile List<GregTechMultiblocks.Multiblock> multiblocks = Collections.emptyList();
     private int multiblockScans;
+    /** The scan that last checked each controller's structure. */
+    private final Map<BlockPos, Integer> multiblockChecks = new HashMap<BlockPos, Integer>();
     /**
      * Fluid the bot left in input hatches, by hatch: whole containers pour more than a recipe may use. A hatch holding
-     * it is the bot's to pour onto; one holding anything else is someone else's.
+     * no more than this of it is the bot's to pour onto; one holding anything else is someone else's.
      */
-    private final Map<BlockPos, String> hatchLeftovers = new HashMap<BlockPos, String>();
+    private final Map<BlockPos, FluidStack> hatchLeftovers = new HashMap<BlockPos, FluidStack>();
     /** Tanks and sinks near the player that fill a held container on right-click. */
     private List<FluidSource> fluidSources = Collections.emptyList();
     /** GregTech storage tanks near the player; what they hold is read from their GUI into {@link #machineTanks}. */
@@ -461,14 +467,11 @@ public class ClientBotController {
         }
         for (ClientTask task : tasks) {
             TrackedAction action = trackedAction(task);
-            if (action != null) action.cancel("Stopped by user");
+            String left = leftBehind(task.multiblock);
+            if (action != null) action.cancel("Stopped by user" + (left == null ? "" : "; " + left));
+            if (left != null && minecraft != null && minecraft.thePlayer != null) minecraft.thePlayer
+                .addChatComponentMessage(new ChatComponentText("[GTNH AI Bot] Stopped part way: " + left));
         }
-        for (ClientTask task : tasks) if (task.multiblock != null && task.multiblock.poweredOff
-            && minecraft != null
-            && minecraft.thePlayer != null)
-            minecraft.thePlayer.addChatComponentMessage(
-                new ChatComponentText(
-                    "[GTNH AI Bot] The " + task.multiblock.name + " was left switched off; switch it back on"));
         tasks.clear();
         navigator.reset();
         controlSource = "idle";
@@ -658,13 +661,13 @@ public class ClientBotController {
         // vanish from the plan.
         for (GregTechMachines.Machine machine : machines)
             if (!inScanArea(machine.x, machine.z, playerChunkX, playerChunkZ)) found.add(machine);
-        // A structure check walks the whole structure, so known controllers repeat theirs only now and then.
-        boolean recheck = multiblockScans++ % MULTIBLOCK_RECHECK_SCANS == 0;
+        int scan = multiblockScans++;
         Map<BlockPos, GregTechMultiblocks.Multiblock> checked = new HashMap<BlockPos, GregTechMultiblocks.Multiblock>();
         for (GregTechMultiblocks.Multiblock multiblock : multiblocks) {
             if (!inScanArea(multiblock.x, multiblock.z, playerChunkX, playerChunkZ)) foundMultiblocks.add(multiblock);
-            else if (!recheck) checked.put(new BlockPos(multiblock.x, multiblock.y, multiblock.z), multiblock);
+            else checked.put(new BlockPos(multiblock.x, multiblock.y, multiblock.z), multiblock);
         }
+        int rechecks = 0;
         for (FluidSource source : fluidSources)
             if (!inScanArea(source.at.x, source.at.z, playerChunkX, playerChunkZ)) sources.add(source);
         for (BlockPos tank : storageTanks) if (!inScanArea(tank.x, tank.z, playerChunkX, playerChunkZ)) tanks.add(tank);
@@ -687,9 +690,17 @@ public class ClientBotController {
             if (machine != null) {
                 found.add(machine);
                 if (!machine.operable && GregTechMultiblocks.isController(tile)) {
-                    GregTechMultiblocks.Multiblock multiblock = checked
-                        .get(new BlockPos(tile.xCoord, tile.yCoord, tile.zCoord));
-                    if (multiblock == null) multiblock = GregTechMultiblocks.read(tile);
+                    BlockPos at = new BlockPos(tile.xCoord, tile.yCoord, tile.zCoord);
+                    GregTechMultiblocks.Multiblock multiblock = checked.get(at);
+                    Integer checkedAt = multiblockChecks.get(at);
+                    // A structure check walks the whole structure, so a few known controllers repeat theirs per
+                    // scan, in turn; whether each runs and is switched on is read every scan.
+                    if (multiblock == null || checkedAt == null
+                        || scan - checkedAt.intValue() >= MULTIBLOCK_RECHECK_SCANS
+                            && rechecks++ < MULTIBLOCK_RECHECKS_PER_SCAN) {
+                        multiblock = GregTechMultiblocks.read(tile);
+                        multiblockChecks.put(at, Integer.valueOf(scan));
+                    } else multiblock = GregTechMultiblocks.refresh(multiblock, tile);
                     if (multiblock != null) foundMultiblocks.add(multiblock);
                 }
             } else if (GregTechMachines.isStorageTank(tile))
@@ -716,6 +727,7 @@ public class ClientBotController {
         machines = Collections.emptyList();
         multiblocks = Collections.emptyList();
         multiblockScans = 0;
+        multiblockChecks.clear();
         hatchLeftovers.clear();
         fluidSources = Collections.emptyList();
         storageTanks = Collections.emptyList();
@@ -1531,10 +1543,14 @@ public class ClientBotController {
         try {
             keep = runTask(mc, task);
         } catch (Exception ex) {
-            keep = false;
-            if (tracked != null) tracked.fail(
-                ex.getMessage() == null ? ex.getClass()
-                    .getSimpleName() : ex.getMessage());
+            String why = ex.getMessage() == null ? ex.getClass()
+                .getSimpleName() : ex.getMessage();
+            // A multiblock run still takes back its inputs and switches the controller on first.
+            if (task.multiblock != null) keep = failCraft(mc.thePlayer, task, why);
+            else {
+                keep = false;
+                if (tracked != null) tracked.fail(why);
+            }
         }
         if (!keep) {
             if (task.kind == TaskKind.CRAFT) {
@@ -2519,9 +2535,10 @@ public class ClientBotController {
             System.out.println("[GTNH AI Bot] " + message);
             abandonTasks(message);
         }
+        // A person who played moments ago may be reading the death screen; moving the mouse there is not seen.
         if (respawnRequested || !unattended
             || now - diedAtMs < RESPAWN_DELAY_MS
-            || lastHumanInputMs > diedAtMs
+            || now - lastHumanInputMs < HUMAN_IDLE_MS
             || mc.theWorld.getWorldInfo()
                 .isHardcoreModeEnabled())
             return;
@@ -2542,6 +2559,8 @@ public class ClientBotController {
         synchronized (this) {
             ClientTask active = tasks.peek();
             if (active != null && active.actionId != null) interruption.addProperty("actionId", active.actionId);
+            String left = active == null ? null : leftBehind(active.multiblock);
+            if (left != null) interruption.addProperty("leftBehind", left);
         }
         return interruption;
     }
@@ -2550,7 +2569,8 @@ public class ClientBotController {
     private synchronized void abandonTasks(String reason) {
         for (ClientTask pending : tasks) {
             TrackedAction action = trackedAction(pending);
-            if (action != null) action.fail(reason);
+            String left = leftBehind(pending.multiblock);
+            if (action != null) action.fail(reason + (left == null ? "" : "; " + left));
         }
         stopAll();
     }
@@ -3614,9 +3634,21 @@ public class ClientBotController {
                     .getName();
             if (tank == null) problem = "shows no tank in its hatch at " + at;
             else if (run.inputHatches.contains(at)) {
+                FluidStack left = hatchLeftovers.get(at);
                 if (fluid == null) hatchLeftovers.remove(at);
-                else if (fluid.equals(hatchLeftovers.get(at))) run.leftovers.put(at, fluid);
-                else problem = "has " + fluid + " in its input hatch at " + at + ", so someone else is using it";
+                else if (left == null || !fluid.equals(
+                    left.getFluid()
+                        .getName())
+                    || content.amount > left.amount)
+                    problem = "has " + fluid + " in its input hatch at " + at + ", so someone else is using it";
+                else if (!takesFluid(recipe.getMachine(), fluid)) problem = "has " + fluid
+                    + " the bot left in its input hatch at "
+                    + at
+                    + ", which could select another recipe";
+                else {
+                    hatchLeftovers.put(at, content.copy());
+                    run.leftovers.put(at, fluid);
+                }
             } else {
                 // Only an empty hatch is drawn from: fluid already there is not the bot's.
                 String wanted = recipe.getOutputContainer()
@@ -3629,6 +3661,12 @@ public class ClientBotController {
         if (problem != null) return endMultiblock(mc, player, task, MultiblockEnding.UNUSABLE, problem);
         run.visits.poll();
         return true;
+    }
+
+    private static boolean takesFluid(MachineRecipe machine, String fluid) {
+        for (MachineRecipe.Fluid input : machine.getFluidInputs()) if (input.getName()
+            .equals(fluid)) return true;
+        return false;
     }
 
     /** Picks the input bus and a hatch for each fluid, once the survey found which are free. */
@@ -3694,7 +3732,6 @@ public class ClientBotController {
             MultiblockEnding.UNUSABLE,
             "has no empty output hatch that takes " + recipe.getOutputContainer()
                 .getFluid());
-        run.powerCycle = !run.fluids.isEmpty();
         task.outputCountBefore = heldCount(player, recipe.getOutput());
         task.rejectionsBefore = containerSync.getRejections();
         updateAction(
@@ -3744,6 +3781,9 @@ public class ClientBotController {
             Integer.valueOf(
                 ingredient.isConsumed() ? ingredient.getCount() * crafts
                     : run.craftsDone == 0 ? ingredient.getCount() : 0));
+        // A running controller searches whenever its inputs change, and a partial load can match another recipe: it
+        // stays on only for a load that goes in at once, one ingredient from one inventory stack.
+        run.powerCycle = !run.fluids.isEmpty() || !loadsAtOnce(player, task.machineInputs);
         run.fillIndex = 0;
         run.waitTicks = 0;
         task.pourPending = false;
@@ -3755,6 +3795,24 @@ public class ClientBotController {
         return true;
     }
 
+    /** Whether the load is one ingredient that a single inventory stack holds enough of. */
+    private boolean loadsAtOnce(EntityClientPlayerMP player, Map<IngredientRequirement, Integer> load) {
+        IngredientRequirement only = null;
+        for (Map.Entry<IngredientRequirement, Integer> entry : load.entrySet()) {
+            if (entry.getValue()
+                .intValue() <= 0) continue;
+            if (only != null) return false;
+            only = entry.getKey();
+        }
+        if (only == null) return true;
+        for (ItemStack stack : player.inventory.mainInventory)
+            if (stack != null && matchesAny(only.getAlternatives(), craftingKey(stack))
+                && stack.stackSize >= load.get(only)
+                    .intValue())
+                return true;
+        return false;
+    }
+
     /** The most of the ingredient one stack holds, as the inventory's own stack of it tells. */
     private int maxStackSize(EntityClientPlayerMP player, IngredientRequirement ingredient) {
         for (ItemStack stack : player.inventory.mainInventory)
@@ -3764,34 +3822,45 @@ public class ClientBotController {
     }
 
     /**
-     * Switches the controller off before loading or on after it, with its GUI's power button, and waits until the
-     * server says it did. A cleanup that switches it back on then ends the multiblock's part in the step.
+     * Switches the controller off before loading or on after it, with its GUI's power button. The button acts on the
+     * client at once, as a guess, so whether the server followed is read from a freshly opened GUI, which the server
+     * fills with the real state. A cleanup that switches it back on then ends the multiblock's part in the step.
      */
     private boolean switchController(Minecraft mc, EntityClientPlayerMP player, ClientTask task, MultiblockRun run,
         RecipeDefinition recipe) {
         boolean on = run.stage == MultiblockStage.POWER_ON;
         if (!on || run.poweredOff) {
+            if (run.switchStep == SWITCH_CLICKED) {
+                if (run.waitTicks++ < MULTIBLOCK_SWITCH_TICKS) return true;
+                run.switchStep = SWITCH_REREAD;
+                run.opened = null;
+            } else if (run.switchStep == SWITCH_START) {
+                run.switchStep = SWITCH_READ;
+                run.opened = null;
+            }
             Boolean opening = openPart(mc, player, task, run, run.controller);
             if (opening != null) return opening.booleanValue();
             TileEntity tile = mc.theWorld.getTileEntity(run.controller.x, run.controller.y, run.controller.z);
             if (GregTechMultiblocks.isAllowedToWork(tile) != on) {
-                if (run.waitTicks++ == 0) {
-                    if (!GregTechMultiblocks.clickPowerSwitch(player.openContainer, tile)) return endMultiblock(
-                        mc,
-                        player,
-                        task,
-                        MultiblockEnding.FAILED,
-                        "The " + run.name + " shows no power button the bot can find");
-                    if (!on) run.poweredOff = true;
-                }
-                if (run.waitTicks > MULTIBLOCK_POWER_TICKS) return endMultiblock(
+                if (run.switchStep == SWITCH_REREAD) return endMultiblock(
                     mc,
                     player,
                     task,
                     MultiblockEnding.FAILED,
                     "The " + run.name + " did not switch " + (on ? "back on" : "off"));
+                if (!GregTechMultiblocks.clickPowerSwitch(player.openContainer, tile)) return endMultiblock(
+                    mc,
+                    player,
+                    task,
+                    MultiblockEnding.FAILED,
+                    "The " + run.name + " shows no power button the bot can find");
+                // Counted as off from the click on, so every way out tries to switch it back on.
+                if (!on) run.poweredOff = true;
+                run.switchStep = SWITCH_CLICKED;
+                run.waitTicks = 0;
                 return true;
             }
+            run.switchStep = SWITCH_START;
             run.waitTicks = 0;
             run.poweredOff = !on;
         }
@@ -3828,7 +3897,8 @@ public class ClientBotController {
         int have = content != null && name.equals(
             content.getFluid()
                 .getName()) ? content.amount : 0;
-        if (have > 0) hatchLeftovers.put(hatch, name);
+        // Everything in the hatch is the bot's: it was empty or held only the bot's own leftover.
+        if (have > 0) hatchLeftovers.put(hatch, content.copy());
         FluidContainers filled = new FluidContainers() {
 
             @Override
@@ -3900,7 +3970,16 @@ public class ClientBotController {
         ItemStack circuit = GregTechMultiblocks.busCircuit(bus);
         boolean configured = machine.getCircuit() == MachineRecipe.NO_CIRCUIT ? circuit == null
             : circuit != null && circuit.getItemDamage() == machine.getCircuit();
-        if (!configured && run.waitTicks++ < MACHINE_CIRCUIT_WAIT_TICKS) return true;
+        if (!configured) {
+            // Items loaded under a wrong circuit could start another recipe.
+            if (run.waitTicks++ < MACHINE_CIRCUIT_WAIT_TICKS) return true;
+            return endMultiblock(
+                mc,
+                player,
+                task,
+                MultiblockEnding.FAILED,
+                "The input bus at " + run.bus + " did not show the programmed circuit the recipe needs");
+        }
         Map<Integer, Slot> slots = machineSlots(player);
         boolean movedAny = false;
         for (Map.Entry<IngredientRequirement, Integer> entry : task.machineInputs.entrySet()) {
@@ -3968,6 +4047,7 @@ public class ClientBotController {
         if (run.started ? run.idleTicks > MULTIBLOCK_IDLE_TICKS : run.runTicks > MULTIBLOCK_START_TICKS) {
             run.problem = GregTechMultiblocks.guiProblem(tile);
             run.result = GregTechMultiblocks.recipeResult(tile);
+            run.resultId = GregTechMultiblocks.recipeResultId(tile);
             run.visits.clear();
             run.visits.addAll(run.drawHatches.isEmpty() ? run.outputBuses : run.drawHatches);
             task.collectAttempts = 0;
@@ -4052,11 +4132,14 @@ public class ClientBotController {
             return startRound(mc, player, task, run, step);
         }
         String said = run.result == null || run.result.isEmpty() ? "" : " (it says: " + run.result + ")";
+        // Only a controller that found no recipe for the inputs points at the recipe; one short of power or heat, or
+        // with full outputs, is only this multiblock's problem.
         if (run.craftsDone == 0 && produced <= 0) return endMultiblock(
             mc,
             player,
             task,
-            run.problem != null ? MultiblockEnding.UNUSABLE : MultiblockEnding.REFUSED,
+            run.problem == null && "no_recipe".equals(run.resultId) ? MultiblockEnding.REFUSED
+                : MultiblockEnding.UNUSABLE,
             run.problem != null ? run.problem : "did not run the recipe" + said);
         return endMultiblock(
             mc,
@@ -4155,22 +4238,31 @@ public class ClientBotController {
     private boolean endMultiblock(Minecraft mc, EntityClientPlayerMP player, ClientTask task, MultiblockEnding ending,
         String message) {
         MultiblockRun run = task.multiblock;
-        if (run.ending != null) {
-            closeMachine(mc, player);
-            task.multiblock = null;
-            return failCraft(
-                player,
-                task,
-                (run.message == null ? "" : run.message + "; then: ") + message
-                    + (run.busLoaded ? "; inputs were left in the input bus at " + run.bus : "")
-                    + (run.poweredOff ? "; the " + run.name + " was left switched off" : ""));
-        }
+        if (run.ending == null) return beginEnding(task, run, ending, message);
+        closeMachine(mc, player);
+        return failCraft(player, task, message);
+    }
+
+    /** Starts the cleanup that every way out of a multiblock run goes through. */
+    private static boolean beginEnding(ClientTask task, MultiblockRun run, MultiblockEnding ending, String message) {
         run.ending = ending;
         run.message = message;
         run.stage = run.busLoaded ? MultiblockStage.TAKE_BACK : MultiblockStage.POWER_ON;
+        // The failure may have closed the GUI or used up the wait for the server: start both afresh.
+        run.opened = null;
+        run.switchStep = SWITCH_START;
         run.waitTicks = 0;
+        task.phaseWaitTicks = 0;
         task.collectAttempts = 0;
         return true;
+    }
+
+    /** What a multiblock run stopped part way left in the world, or null. */
+    private static String leftBehind(MultiblockRun run) {
+        if (run == null) return null;
+        String bus = run.busLoaded ? "inputs were left in the input bus at " + run.bus + " of the " + run.name : null;
+        String off = run.poweredOff ? "the " + run.name + " at " + run.controller + " may still be switched off" : null;
+        return bus == null ? off : off == null ? bus : bus + "; " + off;
     }
 
     private boolean finishMultiblock(Minecraft mc, EntityClientPlayerMP player, ClientTask task,
@@ -4178,6 +4270,7 @@ public class ClientBotController {
         MultiblockRun run = task.multiblock;
         closeMachine(mc, player);
         task.multiblock = null;
+        refreshMultiblock(mc, run.controller);
         switch (run.ending) {
             case DONE:
                 String left = byproductFluids(recipe, run.craftsDone);
@@ -4195,6 +4288,15 @@ public class ClientBotController {
             default:
                 return failCraft(player, task, run.message);
         }
+    }
+
+    /** Reads again whether a multiblock the bot ran is on, as the plan after it must not see a scan made meanwhile. */
+    private void refreshMultiblock(Minecraft mc, BlockPos at) {
+        TileEntity tile = mc.theWorld.getTileEntity(at.x, at.y, at.z);
+        List<GregTechMultiblocks.Multiblock> updated = new ArrayList<GregTechMultiblocks.Multiblock>(multiblocks);
+        for (int i = 0; i < updated.size(); i++)
+            if (at.equals(at(updated.get(i)))) updated.set(i, GregTechMultiblocks.refresh(updated.get(i), tile));
+        multiblocks = Collections.unmodifiableList(updated);
     }
 
     /** The fluids the recipe made besides the one drawn into containers, as "1000 mB hydrogen", or null. */
@@ -4982,6 +5084,16 @@ public class ClientBotController {
     }
 
     private boolean failCraft(EntityClientPlayerMP player, ClientTask task, String message) {
+        MultiblockRun run = task.multiblock;
+        if (run != null) {
+            // Every failure in a multiblock run first takes back the bot's inputs and switches the controller on; one
+            // during that cleanup ends the craft, naming what was left.
+            if (run.ending == null) return beginEnding(task, run, MultiblockEnding.FAILED, message);
+            task.multiblock = null;
+            String left = leftBehind(run);
+            message = (run.message == null ? "" : run.message + "; then: ") + message
+                + (left == null ? "" : "; " + left);
+        }
         TrackedAction action = trackedAction(task);
         if (action != null) action.fail(message);
         player.addChatComponentMessage(new ChatComponentText("[GTNH AI Bot] Craft failed: " + message));
@@ -6186,15 +6298,19 @@ public class ClientBotController {
         /** Each fluid input with the hatch it is poured into. */
         private final List<MachineRecipe.Fluid> fluids = new ArrayList<MachineRecipe.Fluid>();
         private final List<BlockPos> fluidHatches = new ArrayList<BlockPos>();
-        /** Whether loading switches the controller off: inputs in several hatches go in over many ticks. */
+        /** Whether this round's load switches the controller off, as it goes in over several ticks. */
         private boolean powerCycle;
         private boolean poweredOff;
+        /** How far switching the controller has got: one of the SWITCH_ steps. */
+        private int switchStep;
         private boolean busLoaded;
         private boolean circuitSent;
         private int craftsDone, roundCrafts, fillIndex, waitTicks, runTicks, idleTicks;
         private boolean started;
         /** What the controller's GUI said when the round ended. */
         private String problem, result;
+        /** The ID of the controller's last recipe check, which tells a missing recipe from a lack of power or heat. */
+        private String resultId;
         private MultiblockEnding ending;
         private String message;
 
