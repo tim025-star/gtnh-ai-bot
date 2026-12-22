@@ -17,6 +17,11 @@ public final class RecipeCatalog {
      * recipes per item id, so a lookup for one variant must not scan all of them.
      */
     private final Map<String, List<RecipeDefinition>> recipesByVariant = new HashMap<String, List<RecipeDefinition>>();
+    /**
+     * GregTech recipes by a fluid they make, each with the fluid's bulk key as its output, counted in millibuckets.
+     * Kept apart from {@link #find}: crafting moves fluid only in containers, while a line pipes it out of the tank.
+     */
+    private final Map<String, List<RecipeDefinition>> fluidMakers = new HashMap<String, List<RecipeDefinition>>();
     /** Written on the client thread while a planner may be reading on its own thread. */
     private final Set<String> disabledRecipeIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
@@ -39,6 +44,20 @@ public final class RecipeCatalog {
             recipesByVariant.put(variant, variants);
         }
         variants.add(recipe);
+    }
+
+    /** @param recipe a GregTech recipe whose output is a fluid's bulk key and the millibuckets one craft makes */
+    public void addFluidMaker(RecipeDefinition recipe) {
+        String fluid = Fluids.fluidOf(recipe.getOutput());
+        List<RecipeDefinition> makers = fluidMakers.get(fluid);
+        if (makers == null) fluidMakers.put(fluid, makers = new ArrayList<RecipeDefinition>());
+        makers.add(recipe);
+    }
+
+    /** The GregTech recipes whose output tank fills with the fluid, whatever amount a craft makes. */
+    public List<RecipeDefinition> fluidMakers(String fluid) {
+        List<RecipeDefinition> makers = fluidMakers.get(fluid);
+        return makers == null ? Collections.<RecipeDefinition>emptyList() : makers;
     }
 
     private static String variantKey(String itemId, int damage) {

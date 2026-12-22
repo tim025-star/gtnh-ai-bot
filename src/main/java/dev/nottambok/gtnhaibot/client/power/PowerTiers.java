@@ -11,6 +11,8 @@ public final class PowerTiers {
 
     private static final String[] NAMES = { "ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV",
         "UIV", "UMV", "UXV", "MAX" };
+    /** The highest tier, MAX. */
+    public static final int MAX_TIER = NAMES.length - 1;
     /** GTValues.V caps the last tier just below Integer.MAX_VALUE. */
     private static final long MAX_VOLTAGE = 2147483640L;
 
@@ -18,7 +20,13 @@ public final class PowerTiers {
 
     public static long voltage(int tier) {
         if (tier < 0 || tier >= NAMES.length) throw new IllegalArgumentException("no voltage tier " + tier);
-        return tier == NAMES.length - 1 ? MAX_VOLTAGE : 8L << (2 * tier);
+        return tier == MAX_TIER ? MAX_VOLTAGE : 8L << (2 * tier);
+    }
+
+    /** The lowest tier whose voltage reaches the given one, so a machine's input voltage names its tier. */
+    public static int tierOf(long voltage) {
+        for (int tier = 0; tier < MAX_TIER; tier++) if (voltage(tier) >= voltage) return tier;
+        return MAX_TIER;
     }
 
     public static String name(int tier) {

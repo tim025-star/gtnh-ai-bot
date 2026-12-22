@@ -3,6 +3,7 @@ import { z } from "zod";
 const coordinate = z.number().int().min(-30_000_000).max(30_000_000);
 const side = z.number().int().min(0).max(5);
 const euPerTick = z.number().int().min(1).max(2_147_483_647);
+const perMinute = z.number().int().min(1).max(100_000);
 // GregTech voltage tiers; its fuel generators exist up to IV.
 const voltageTier = z.enum([
 	"ULV",
@@ -82,6 +83,12 @@ export const botActionSchema = z.discriminatedUnion("type", [
 		voltage: voltageTier,
 	}),
 	z.object({
+		type: z.literal("designLine"),
+		item: z.string().trim().min(1).max(160),
+		perMinute,
+		voltage: voltageTier,
+	}),
+	z.object({
 		type: z.literal("eat"),
 		item: z.string().trim().max(160).default(""),
 	}),
@@ -150,6 +157,7 @@ const agentDecisionWireSchema = z.object({
 		"selectItem",
 		"diagnose",
 		"powerPlan",
+		"designLine",
 		"eat",
 		"command",
 		"none",
@@ -165,6 +173,7 @@ const agentDecisionWireSchema = z.object({
 	count: z.number().int().min(1).max(64),
 	query: z.string().max(160),
 	euPerTick,
+	perMinute,
 	voltage: voltageTier,
 	command: z.string().max(100),
 	question: z.string().max(500),
@@ -246,6 +255,14 @@ export function parseAgentDecision(value: unknown): AgentDecision {
 					action = {
 						type: wire.actionType,
 						euPerTick: wire.euPerTick,
+						voltage: wire.voltage,
+					};
+					break;
+				case "designLine":
+					action = {
+						type: wire.actionType,
+						item: wire.item,
+						perMinute: wire.perMinute,
 						voltage: wire.voltage,
 					};
 					break;

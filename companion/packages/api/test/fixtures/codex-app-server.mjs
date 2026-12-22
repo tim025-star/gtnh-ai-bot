@@ -20,6 +20,7 @@ const wire = {
 	count: 1,
 	query: "",
 	euPerTick: 1,
+	perMinute: 1,
 	voltage: "LV",
 	command: "",
 	question: "",

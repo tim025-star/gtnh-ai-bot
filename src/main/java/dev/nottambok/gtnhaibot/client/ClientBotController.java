@@ -97,6 +97,10 @@ import dev.nottambok.gtnhaibot.client.crafting.RecipeDefinition;
 import dev.nottambok.gtnhaibot.client.crafting.RecipeStation;
 import dev.nottambok.gtnhaibot.client.crafting.ResourceLedger;
 import dev.nottambok.gtnhaibot.client.crafting.StackKey;
+import dev.nottambok.gtnhaibot.client.line.LineDesign;
+import dev.nottambok.gtnhaibot.client.line.LinePlanner;
+import dev.nottambok.gtnhaibot.client.line.MachineCatalog;
+import dev.nottambok.gtnhaibot.client.line.MachineKind;
 import dev.nottambok.gtnhaibot.client.machines.GregTechMachines;
 import dev.nottambok.gtnhaibot.client.machines.GregTechMultiblocks;
 import dev.nottambok.gtnhaibot.client.machines.SettingSwitch;
@@ -281,6 +285,8 @@ public class ClientBotController {
     private boolean respawnRequested;
     /** Whether the last client tick ran in a world. */
     private boolean inWorld;
+    /** Whether the machine catalog has been read ahead of the first designLine. */
+    private boolean machineCatalogRead;
     private int autoEatCooldown;
     /** The chests of the current server; switched when the client joins another server or world. */
     private StorageMemory storage = new StorageMemory(null);
@@ -682,6 +688,23 @@ public class ClientBotController {
             return "POWER the recipe index, which holds fuel values and fluid recipes, is " + recipeIndex.getState()
                 .name()
                 .toLowerCase(Locale.ROOT) + " (" + recipeIndex.size() + " recipes so far); try again when it is ready";
+        List<PowerPlanner.Generator> generators = powerSurvey.generators();
+        return PowerPlanner.describe(
+            euPerTick,
+            tier,
+            PowerPlanner.plan(
+                euPerTick,
+                tier,
+                powerSupplies(mc.thePlayer),
+                machineMaps(),
+                generators,
+                recipeIndex.getPowerCatalog()),
+            generators,
+            3800);
+    }
+
+    /** For each recipe map, the most EU/t one of the base's machines for it lets a recipe draw. */
+    private Map<String, Long> machineMaps() {
         // Formed multiblocks count with the EU/t their hatches allow; a controller alone is no machine yet.
         Set<BlockPos> controllers = new HashSet<BlockPos>();
         Map<String, Long> maps = new HashMap<String, Long>();
@@ -693,15 +716,100 @@ public class ClientBotController {
         for (GregTechMachines.Machine machine : machines)
             if (!controllers.contains(new BlockPos(machine.x, machine.y, machine.z)))
                 for (String map : machine.recipeMaps) maxVoltage(maps, map, machine.voltage);
-        List<PowerPlanner.Generator> generators = powerSurvey.generators();
-        return PowerPlanner.describe(
-            euPerTick,
-            tier,
-            PowerPlanner
-                .plan(euPerTick, tier, powerSupplies(mc.thePlayer), maps, generators, recipeIndex.getPowerCatalog()),
-            generators,
-            3800);
+        return maps;
     }
+
+    /**
+     * Designs a line making perMinute of the item in machines of at most the voltage tier, from the recipe index, the
+     * machine catalog, the stock and fluids the bot knows of, and the machines nearby, then ranks ways to power it.
+     * Nothing is built.
+     */
+    public synchronized String designLine(String item, int perMinute, String voltage) {
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc == null || mc.thePlayer == null || mc.theWorld == null) return "LINE code=NO_WORLD";
+        int tier = PowerTiers.parse(voltage);
+        if (tier < 0) return "LINE unknown voltage " + voltage + "; use a tier name such as LV or MV";
+        if (perMinute <= 0) return "LINE perMinute must be positive";
+        if (!recipeIndex.isReady()) return "LINE the recipe index is " + recipeIndex.getState()
+            .name()
+            .toLowerCase(Locale.ROOT) + " (" + recipeIndex.size() + " recipes so far); try again when it is ready";
+        List<MachineKind> kinds = MachineCatalog.all();
+        if (kinds.isEmpty()) return "LINE the machine catalog is empty: GregTech's machines could not be read, so no"
+            + " line can be designed";
+        List<PowerPlanner.Supply> supplies = powerSupplies(mc.thePlayer);
+        LineDesign design = new LinePlanner(
+            recipeIndex.getCatalog(),
+            kinds,
+            new LinePlanner.Base(
+                resourceLedger(mc.thePlayer, Collections.<BlockPos>emptySet()),
+                supplies,
+                lineMachines())).design(StackKey.parse(item), perMinute, tier);
+        // The power options get what the design leaves of the 3800 characters, and at least 900.
+        String text = design.describe(2900, ITEM_NAMES);
+        int powerTier = design.dominantTier();
+        if (powerTier < 0) return text;
+        // One supply at the tier drawing the most, with transformers for the other tiers, carries the whole peak.
+        long peak = design.peak();
+        List<PowerPlanner.Generator> generators = powerSurvey.generators();
+        return text + " | "
+            + PowerPlanner.describe(
+                peak,
+                powerTier,
+                PowerPlanner.plan(peak, powerTier, supplies, machineMaps(), generators, recipeIndex.getPowerCatalog()),
+                generators,
+                3800 - text.length() - 3);
+    }
+
+    /** The base's electric machines as a line design sees them: free when idle and not part of another line. */
+    private List<LinePlanner.Machine> lineMachines() {
+        List<LinePlanner.Machine> out = new ArrayList<LinePlanner.Machine>();
+        Set<BlockPos> controllers = new HashSet<BlockPos>();
+        for (GregTechMultiblocks.Multiblock multiblock : multiblocks) {
+            controllers.add(new BlockPos(multiblock.x, multiblock.y, multiblock.z));
+            out.add(
+                new LinePlanner.Machine(
+                    multiblock.name,
+                    multiblock.recipeMaps,
+                    PowerTiers.tierOf(multiblock.euPerTick),
+                    multiblock.euPerTick,
+                    multiblock.heat,
+                    true,
+                    !multiblock.active && multiblock.problem == null,
+                    multiblock.x + "," + multiblock.y + "," + multiblock.z));
+        }
+        for (GregTechMachines.Machine machine : machines) {
+            if (!machine.electric || controllers.contains(new BlockPos(machine.x, machine.y, machine.z))) continue;
+            // A machine with covers is part of someone's automation even while it waits for input.
+            out.add(
+                new LinePlanner.Machine(
+                    machine.name,
+                    machine.recipeMaps,
+                    PowerTiers.tierOf(machine.voltage),
+                    machine.voltage,
+                    -1,
+                    false,
+                    machine.operable && !machine.active,
+                    machine.x + "," + machine.y + "," + machine.z));
+        }
+        return out;
+    }
+
+    /** Item display names for line designs; null for fluids and unknown items. */
+    private static final LineDesign.Names ITEM_NAMES = new LineDesign.Names() {
+
+        @Override
+        public String of(StackKey key) {
+            Object item = Item.itemRegistry.getObject(key.getItemId());
+            if (!(item instanceof Item)) return null;
+            try {
+                return new ItemStack((Item) item, 1, key.getDamage() == StackKey.WILDCARD_DAMAGE ? 0 : key.getDamage())
+                    .getDisplayName();
+            } catch (RuntimeException ex) {
+                // Some mods' items throw for a damage value they do not define.
+                return null;
+            }
+        }
+    };
 
     private static void maxVoltage(Map<String, Long> maps, String map, long voltage) {
         Long known = maps.get(map);
@@ -1609,6 +1717,12 @@ public class ClientBotController {
         processApiCalls();
         // Recipes are registered before any world loads, so indexing starts at the main menu.
         recipeIndex.tick();
+        // GregTech has registered its machines by the time its recipes are indexed. Reading them now keeps the
+        // reflection off the first designLine request; one try, as a failed read would fail again every tick.
+        if (!machineCatalogRead && recipeIndex.isReady()) {
+            machineCatalogRead = true;
+            MachineCatalog.all();
+        }
         Minecraft mc = Minecraft.getMinecraft();
         inWorld = mc != null && mc.thePlayer != null && mc.theWorld != null;
         if (!inWorld) {

@@ -514,6 +514,21 @@ public final class LiveRecipeIndex {
                 chance);
             add(definition);
         }
+        // A line pipes each fluid output out of the tank, whatever amount a craft makes.
+        for (MachineRecipe.Fluid fluidOut : machine.getFluidOutputs()) catalog.addFluidMaker(
+            new RecipeDefinition(
+                "gregtech:" + currentGregTechMap + ":" + sequence + ":fluid:" + fluidOut.getName(),
+                "gregtech_recipe_map",
+                RecipeStation.GREGTECH,
+                currentGregTechMap,
+                Fluids.bulk(fluidOut.getName()),
+                fluidOut.getAmount(),
+                ingredients,
+                ingredients.size(),
+                1,
+                false,
+                true,
+                machine));
         // Each fluid output is drawn into empty containers; a container fits when a whole number of them takes one
         // craft's output, since the GUI fills only whole containers. The other fluids stay in the machine.
         for (MachineRecipe.Fluid fluidOut : machine.getFluidOutputs()) {

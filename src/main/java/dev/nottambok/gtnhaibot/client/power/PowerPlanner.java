@@ -37,7 +37,7 @@ public final class PowerPlanner {
         }
 
         /** Both supplies of one fluid as one: continuous if either is, with their stock and flow added. */
-        Supply merge(Supply other) {
+        public Supply merge(Supply other) {
             Supply first = continuous || !other.continuous ? this : other;
             Supply second = first == this ? other : this;
             return new Supply(

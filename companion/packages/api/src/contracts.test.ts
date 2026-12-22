@@ -77,6 +77,7 @@ describe("public contracts", () => {
 			count: 1,
 			query: "",
 			euPerTick: 1,
+			perMinute: 1,
 			voltage: "LV" as const,
 			command: "",
 			question: "",
@@ -108,6 +109,27 @@ describe("public contracts", () => {
 		});
 		expect(() =>
 			parseAgentDecision({ ...base, actionType: "configure", setting: "" }),
+		).toThrow();
+		expect(
+			parseAgentDecision({
+				...base,
+				actionType: "designLine",
+				item: "gregtech:gt.metaitem.01@17305",
+				perMinute: 10,
+				voltage: "MV",
+			}),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: {
+				type: "designLine",
+				item: "gregtech:gt.metaitem.01@17305",
+				perMinute: 10,
+				voltage: "MV",
+			},
+		});
+		expect(() =>
+			parseAgentDecision({ ...base, actionType: "designLine", perMinute: 0 }),
 		).toThrow();
 		expect(() => parseAgentDecision({ ...base, actionType: "none" })).toThrow(
 			"did not include an action type",

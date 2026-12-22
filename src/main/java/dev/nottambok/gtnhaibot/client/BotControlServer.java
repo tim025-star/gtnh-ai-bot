@@ -226,6 +226,14 @@ public class BotControlServer {
                 controller.powerPlan(
                     boundedInt(action, "euPerTick", 1, Integer.MAX_VALUE),
                     limitedString(action, "voltage", 8)));
+        } else if ("designLine".equals(type)) {
+            result = controller.completeImmediateAction(
+                actionId,
+                type,
+                controller.designLine(
+                    limitedString(action, "item", 160),
+                    boundedInt(action, "perMinute", 1, 100000),
+                    limitedString(action, "voltage", 8)));
         } else if ("eat".equals(type)) {
             String item = action.has("item") ? string(action, "item").trim() : "";
             if (item.length() > 160 || item.indexOf('\n') >= 0 || item.indexOf('\r') >= 0)
