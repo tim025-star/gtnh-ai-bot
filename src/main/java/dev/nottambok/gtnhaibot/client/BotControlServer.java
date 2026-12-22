@@ -15,6 +15,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
+import dev.nottambok.gtnhaibot.client.machines.GregTechMachines;
+
 public class BotControlServer {
 
     private static final int PORT = 8246;
@@ -183,6 +185,27 @@ public class BotControlServer {
                     + coordinate(action, "z")
                     + " "
                     + boundedInt(action, "side", 0, 5));
+        } else if ("configure".equals(type)) {
+            String setting = string(action, "setting");
+            if (GregTechMachines.Setting.byId(setting) == null)
+                throw new BadRequest(400, "setting is not one the bot may change");
+            JsonElement value = action.get("value");
+            if (value == null || !value.isJsonPrimitive()
+                || !value.getAsJsonPrimitive()
+                    .isBoolean())
+                throw new BadRequest(400, "value must be true or false");
+            result = controller.enqueueFromWeb(
+                actionId,
+                type,
+                "configure " + coordinate(action, "x")
+                    + " "
+                    + y(action)
+                    + " "
+                    + coordinate(action, "z")
+                    + " "
+                    + setting
+                    + " "
+                    + value.getAsBoolean());
         } else if ("craft".equals(type)) {
             result = controller.enqueueFromWeb(
                 actionId,
@@ -196,6 +219,13 @@ public class BotControlServer {
             if (query.length() > 160 || query.indexOf('\n') >= 0 || query.indexOf('\r') >= 0)
                 throw new BadRequest(400, "query is invalid");
             result = controller.completeImmediateAction(actionId, type, controller.diagnose(query));
+        } else if ("powerPlan".equals(type)) {
+            result = controller.completeImmediateAction(
+                actionId,
+                type,
+                controller.powerPlan(
+                    boundedInt(action, "euPerTick", 1, Integer.MAX_VALUE),
+                    limitedString(action, "voltage", 8)));
         } else if ("eat".equals(type)) {
             String item = action.has("item") ? string(action, "item").trim() : "";
             if (item.length() > 160 || item.indexOf('\n') >= 0 || item.indexOf('\r') >= 0)

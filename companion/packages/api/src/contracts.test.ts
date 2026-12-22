@@ -71,9 +71,13 @@ describe("public contracts", () => {
 			z: -10,
 			player: "",
 			side: 0,
+			setting: "",
+			value: false,
 			item: "",
 			count: 1,
 			query: "",
+			euPerTick: 1,
+			voltage: "LV" as const,
 			command: "",
 			question: "",
 			summary: "",
@@ -84,6 +88,27 @@ describe("public contracts", () => {
 			rationale: base.rationale,
 			action: { type: "goto", x: 10, y: 64, z: -10 },
 		});
+		expect(
+			parseAgentDecision({
+				...base,
+				actionType: "configure",
+				setting: "itemAutoOutput",
+			}),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: {
+				type: "configure",
+				x: 10,
+				y: 64,
+				z: -10,
+				setting: "itemAutoOutput",
+				value: false,
+			},
+		});
+		expect(() =>
+			parseAgentDecision({ ...base, actionType: "configure", setting: "" }),
+		).toThrow();
 		expect(() => parseAgentDecision({ ...base, actionType: "none" })).toThrow(
 			"did not include an action type",
 		);

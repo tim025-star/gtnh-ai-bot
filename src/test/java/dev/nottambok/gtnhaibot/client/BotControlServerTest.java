@@ -49,6 +49,27 @@ class BotControlServerTest {
     }
 
     @Test
+    void configuresOnlyWhitelistedMachineSettings() {
+        ClientBotController controller = new ClientBotController();
+        BotControlServer server = new BotControlServer(
+            controller,
+            new PairingManager("01234567890123456789012345678901"));
+        JsonObject action = new JsonObject();
+        action.addProperty("type", "configure");
+        action.addProperty("x", 752);
+        action.addProperty("y", 54);
+        action.addProperty("z", -161);
+        action.addProperty("setting", "mAllowInputFromOutputSide");
+        action.addProperty("value", false);
+
+        assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        action.addProperty("setting", "itemAutoOutput");
+        server.executeAction("12345678-abce", action);
+
+        assertEquals("[CONFIGURE(752,54,-161)]", controller.listTasks());
+    }
+
+    @Test
     void aDecisionCannotOverrideAnInGameCommandIssuedAfterItsSnapshot() {
         ClientBotController controller = new ClientBotController() {
 

@@ -75,7 +75,7 @@ public final class GregTechMachines {
         }
     }
 
-    private static Class<?> gregTechTile;
+    static Class<?> gregTechTile;
     private static Class<?> basicMachine;
     private static Class<?> recipeMapWorkable;
     private static Class<?> slotItemHandler;
@@ -86,7 +86,7 @@ public final class GregTechMachines {
 
     private GregTechMachines() {}
 
-    private static synchronized boolean available() {
+    static synchronized boolean available() {
         if (!loaded) {
             loaded = true;
             try {
@@ -197,18 +197,103 @@ public final class GregTechMachines {
      * true, so a machine is never trusted blindly.
      */
     public static boolean outputsAutomatically(TileEntity tile) {
+        return pushesOut(tile, Setting.ITEM_AUTO_OUTPUT, "getTileEntityAtSide");
+    }
+
+    /**
+     * As {@link #outputsAutomatically} for the output tank: with fluid auto-output on, GT pours it into a tank or pipe
+     * at the output face.
+     */
+    public static boolean outputsFluidsAutomatically(TileEntity tile) {
+        return pushesOut(tile, Setting.FLUID_AUTO_OUTPUT, "getITankContainerAtSide");
+    }
+
+    private static boolean pushesOut(TileEntity tile, Setting setting, String neighbourAtSide) {
         Object meta = basicMeta(tile);
         if (meta == null) return true;
         try {
-            if (!Boolean.TRUE.equals(field(meta, "mItemTransfer"))) return false;
+            if (!Boolean.TRUE.equals(field(meta, setting.field))) return false;
             Object front = invoke(tile, "getFrontFacing");
             if (front == null || front.equals(field(meta, "mMainFacing"))) return false;
             return tile.getClass()
-                .getMethod("getTileEntityAtSide", ForgeDirection.class)
+                .getMethod(neighbourAtSide, ForgeDirection.class)
                 .invoke(tile, front) != null;
         } catch (Exception ex) {
             return true;
         }
+    }
+
+    /** A machine setting the bot may change, the way a player does: with a click on its button in the machine's GUI. */
+    public enum Setting {
+
+        /** A basic machine's item auto-output, the field its GUI button toggles, and that button's icon. */
+        ITEM_AUTO_OUTPUT("itemAutoOutput", "item auto-output", "mItemTransfer", "OVERLAY_BUTTON_AUTOOUTPUT_ITEM"),
+        FLUID_AUTO_OUTPUT("fluidAutoOutput", "fluid auto-output", "mFluidTransfer", "OVERLAY_BUTTON_AUTOOUTPUT_FLUID"),
+        /** A multiblock controller's power button. */
+        POWER("power", "power", null, null);
+
+        /** The name the companion uses. */
+        public final String id;
+        public final String label;
+        private final String field;
+        private final String icon;
+
+        Setting(String id, String label, String field, String icon) {
+            this.id = id;
+            this.label = label;
+            this.field = field;
+            this.icon = icon;
+        }
+
+        /** The setting with the companion's name, or null for any other. */
+        public static Setting byId(String id) {
+            for (Setting setting : values()) if (setting.id.equals(id)) return setting;
+            return null;
+        }
+    }
+
+    /**
+     * The setting's value as the client last learned it, or null when the machine has no button for it. Auto-output
+     * is known only once the machine's GUI has synced it; steam machines show no auto-output buttons.
+     */
+    public static Boolean setting(TileEntity tile, Setting setting) {
+        if (setting == Setting.POWER)
+            return GregTechMultiblocks.isController(tile) ? Boolean.valueOf(GregTechMultiblocks.isAllowedToWork(tile))
+                : null;
+        Object meta = basicMeta(tile);
+        if (meta == null) return null;
+        try {
+            if (Boolean.TRUE.equals(invoke(meta, "isSteampowered"))) return null;
+            Object value = field(meta, setting.field);
+            return value instanceof Boolean ? (Boolean) value : null;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Clicks the setting's button in the machine GUI that is open, as a player does. An auto-output button is found by
+     * its icon, wherever a machine places it. The click changes the setting on the client at once, as a guess, and
+     * asks the server for the same. Returns false when the GUI shows no such button.
+     */
+    public static boolean clickSetting(Container container, TileEntity tile, Setting setting) {
+        if (setting == Setting.POWER) return GregTechMultiblocks.clickPowerSwitch(container, tile);
+        try {
+            Object icon = Class.forName("gregtech.api.gui.modularui.GTUITextures")
+                .getField(setting.icon)
+                .get(null);
+            for (Object widget : syncedWidgets(container)) {
+                if (!"com.gtnewhorizons.modularui.common.widget.CycleButtonWidget".equals(
+                    widget.getClass()
+                        .getName())
+                    || field(widget, "texture") != icon) continue;
+                widget.getClass()
+                    .getMethod("onClick", int.class, boolean.class)
+                    .invoke(widget, Integer.valueOf(0), Boolean.FALSE);
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     /** The inside of a cleanroom that is running, where a basic machine may run cleanroom recipes. */
@@ -581,13 +666,13 @@ public final class GregTechMachines {
         if (name != null && !maps.contains(String.valueOf(name))) maps.add(String.valueOf(name));
     }
 
-    private static Object invoke(Object target, String name) throws Exception {
+    static Object invoke(Object target, String name) throws Exception {
         Method method = target.getClass()
             .getMethod(name);
         return method.invoke(target);
     }
 
-    private static Object field(Object target, String name) throws Exception {
+    static Object field(Object target, String name) throws Exception {
         for (Class<?> type = target.getClass(); type != null; type = type.getSuperclass()) {
             try {
                 Field field = type.getDeclaredField(name);

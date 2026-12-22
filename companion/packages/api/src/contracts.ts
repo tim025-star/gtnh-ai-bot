@@ -2,12 +2,27 @@ import { z } from "zod";
 
 const coordinate = z.number().int().min(-30_000_000).max(30_000_000);
 const side = z.number().int().min(0).max(5);
+const euPerTick = z.number().int().min(1).max(2_147_483_647);
+// GregTech voltage tiers; its fuel generators exist up to IV.
+const voltageTier = z.enum([
+	"ULV",
+	"LV",
+	"MV",
+	"HV",
+	"EV",
+	"IV",
+	"LuV",
+	"ZPM",
+	"UV",
+]);
 // One slash command, within Minecraft 1.7.10's 100-character chat limit.
 const serverCommand = z
 	.string()
 	.trim()
 	.max(100)
 	.regex(/^\/[^\r\n]+$/, "Must be a single slash command");
+// The machine settings the bot may change; the mod keeps the same list.
+const machineSetting = z.enum(["itemAutoOutput", "fluidAutoOutput", "power"]);
 
 export const botActionSchema = z.discriminatedUnion("type", [
 	z.object({
@@ -41,6 +56,14 @@ export const botActionSchema = z.discriminatedUnion("type", [
 		side,
 	}),
 	z.object({
+		type: z.literal("configure"),
+		x: coordinate,
+		y: z.number().int().min(0).max(255),
+		z: coordinate,
+		setting: machineSetting,
+		value: z.boolean(),
+	}),
+	z.object({
 		type: z.literal("craft"),
 		item: z.string().trim().min(1).max(160),
 		count: z.number().int().min(1).max(64).default(1),
@@ -52,6 +75,11 @@ export const botActionSchema = z.discriminatedUnion("type", [
 	z.object({
 		type: z.literal("diagnose"),
 		query: z.string().trim().max(160).default(""),
+	}),
+	z.object({
+		type: z.literal("powerPlan"),
+		euPerTick,
+		voltage: voltageTier,
 	}),
 	z.object({
 		type: z.literal("eat"),
@@ -117,9 +145,11 @@ const agentDecisionWireSchema = z.object({
 		"break",
 		"use",
 		"place",
+		"configure",
 		"craft",
 		"selectItem",
 		"diagnose",
+		"powerPlan",
 		"eat",
 		"command",
 		"none",
@@ -129,9 +159,13 @@ const agentDecisionWireSchema = z.object({
 	z: coordinate,
 	player: z.string().max(32),
 	side,
+	setting: z.string().max(40),
+	value: z.boolean(),
 	item: z.string().max(160),
 	count: z.number().int().min(1).max(64),
 	query: z.string().max(160),
+	euPerTick,
+	voltage: voltageTier,
 	command: z.string().max(100),
 	question: z.string().max(500),
 	summary: z.string().max(1000),
@@ -185,6 +219,16 @@ export function parseAgentDecision(value: unknown): AgentDecision {
 						side: wire.side,
 					};
 					break;
+				case "configure":
+					action = {
+						type: wire.actionType,
+						x: wire.x,
+						y: wire.y,
+						z: wire.z,
+						setting: wire.setting,
+						value: wire.value,
+					};
+					break;
 				case "craft":
 					action = {
 						type: wire.actionType,
@@ -197,6 +241,13 @@ export function parseAgentDecision(value: unknown): AgentDecision {
 					break;
 				case "diagnose":
 					action = { type: wire.actionType, query: wire.query };
+					break;
+				case "powerPlan":
+					action = {
+						type: wire.actionType,
+						euPerTick: wire.euPerTick,
+						voltage: wire.voltage,
+					};
 					break;
 				case "eat":
 					action = { type: wire.actionType, item: wire.item };

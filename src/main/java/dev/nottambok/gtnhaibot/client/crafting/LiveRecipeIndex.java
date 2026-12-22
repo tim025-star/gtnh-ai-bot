@@ -28,6 +28,8 @@ import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.oredict.ShapedOreRecipe;
 import net.minecraftforge.oredict.ShapelessOreRecipe;
 
+import dev.nottambok.gtnhaibot.client.power.PowerCatalog;
+
 public final class LiveRecipeIndex {
 
     public enum State {
@@ -43,6 +45,7 @@ public final class LiveRecipeIndex {
     private static final int MAX_RECIPES_PER_TICK = 250;
 
     private final RecipeCatalog catalog = new RecipeCatalog();
+    private final PowerCatalog power = new PowerCatalog();
     private State state = State.NOT_STARTED;
     private List craftingRecipes = Collections.emptyList();
     private int craftingCursor;
@@ -119,6 +122,11 @@ public final class LiveRecipeIndex {
 
     public RecipeCatalog getCatalog() {
         return catalog;
+    }
+
+    /** Generator fuels and fluid-to-fluid recipes, read in the same walk; complete once the index is ready. */
+    public PowerCatalog getPowerCatalog() {
+        return power;
     }
 
     public State getState() {
@@ -421,6 +429,7 @@ public final class LiveRecipeIndex {
     private void addGregTechRecipe(Object recipe) {
         if (recipe == null || booleanField(recipe, "mFakeRecipe") || !booleanField(recipe, "mEnabled")) return;
         ItemStack[] inputs = stackArrayField(recipe, "mInputs");
+        if (PowerCatalog.isFuelMap(currentGregTechMap)) addFuel(recipe, inputs);
         ItemStack[] outputs = stackArrayField(recipe, "mOutputs");
         FluidStack[] fluidOutputs = fluidArrayField(recipe, "mFluidOutputs");
         if (outputs.length == 0 && fluidOutputs.length == 0) return;
@@ -461,6 +470,11 @@ public final class LiveRecipeIndex {
             runnable ? fluidsOut : Collections.<MachineRecipe.Fluid>emptyList(),
             runnable ? heat : 0,
             cleanroom);
+        if (!machine.getFluidInputs()
+            .isEmpty()
+            && !machine.getFluidOutputs()
+                .isEmpty())
+            power.addFluidRecipe(new PowerCatalog.FluidRecipe(machine, consumedItems(ingredients)));
         for (MachineRecipe.Fluid fluid : machine.getFluidInputs()) {
             Set<String> maps = fluidMaps.get(fluid.getName());
             if (maps == null) fluidMaps.put(fluid.getName(), maps = new HashSet<String>());
@@ -524,6 +538,31 @@ public final class LiveRecipeIndex {
                         container));
             }
         }
+    }
+
+    /**
+     * A generator fuel: GregTech's FuelBackend lists one per fluid, given as the fluid or as one filled container of
+     * it, and the recipe's special value is the EU a litre gives at full efficiency.
+     */
+    private void addFuel(Object recipe, ItemStack[] inputs) {
+        FluidStack[] fluids = fluidArrayField(recipe, "mFluidInputs");
+        FluidStack fuel = fluids.length > 0 ? fluids[0]
+            : inputs.length == 1 && inputs[0] != null ? FluidContainerRegistry.getFluidForFilledItem(inputs[0]) : null;
+        if (validFluid(fuel)) power.addFuel(
+            currentGregTechMap,
+            fuel.getFluid()
+                .getName(),
+            intField(recipe, "mSpecialValue"));
+    }
+
+    private static List<String> consumedItems(List<IngredientRequirement> ingredients) {
+        List<String> items = new ArrayList<String>();
+        for (IngredientRequirement ingredient : ingredients) if (ingredient.isConsumed()) items.add(
+            ingredient.getCount() + " x "
+                + ingredient.getAlternatives()
+                    .get(0)
+                    .canonical());
+        return items;
     }
 
     /** The GregTech map whose recipes' special value is the coil heat they need. */

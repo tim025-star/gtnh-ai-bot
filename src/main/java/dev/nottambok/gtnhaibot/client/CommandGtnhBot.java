@@ -21,7 +21,7 @@ public class CommandGtnhBot extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/gtnhbot <pair|goto|follow|break|use|place|craft|status|diagnose|stop|list>";
+        return "/gtnhbot <pair|goto|follow|break|use|place|configure|craft|status|diagnose|stop|list>";
     }
 
     @Override

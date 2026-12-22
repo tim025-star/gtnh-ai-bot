@@ -99,9 +99,13 @@ import dev.nottambok.gtnhaibot.client.crafting.ResourceLedger;
 import dev.nottambok.gtnhaibot.client.crafting.StackKey;
 import dev.nottambok.gtnhaibot.client.machines.GregTechMachines;
 import dev.nottambok.gtnhaibot.client.machines.GregTechMultiblocks;
+import dev.nottambok.gtnhaibot.client.machines.SettingSwitch;
 import dev.nottambok.gtnhaibot.client.navigation.GridPathfinder.Goal;
 import dev.nottambok.gtnhaibot.client.navigation.GridPathfinder.Pos;
 import dev.nottambok.gtnhaibot.client.navigation.PlayerNavigator;
+import dev.nottambok.gtnhaibot.client.power.PowerPlanner;
+import dev.nottambok.gtnhaibot.client.power.PowerSurvey;
+import dev.nottambok.gtnhaibot.client.power.PowerTiers;
 
 public class ClientBotController {
 
@@ -138,9 +142,6 @@ public class ClientBotController {
     private static final int MULTIBLOCK_START_TICKS = 300;
     /** Idle this long after running, a multiblock has nothing left it can run. */
     private static final int MULTIBLOCK_IDLE_TICKS = 120;
-    /** Ticks between clicking a controller's power button and reopening its GUI to read what the server did. */
-    private static final int MULTIBLOCK_SWITCH_TICKS = 10;
-    private static final int SWITCH_START = 0, SWITCH_READ = 1, SWITCH_CLICKED = 2, SWITCH_REREAD = 3;
     private static final int RECIPE_INDEX_CHECK_TICKS = 200;
     private static final int MAX_SNAPSHOT_MACHINES = 30;
     private static final int PLAN_MAX_NODES = 400000;
@@ -238,6 +239,8 @@ public class ClientBotController {
     private List<BlockPos> storageTanks = Collections.emptyList();
     /** The inside of each running cleanroom near the player, by its controller. */
     private Map<BlockPos, GregTechMachines.Cleanroom> cleanrooms = Collections.emptyMap();
+    /** Generators, fluid sources, and tanks near the player, found by the machine scan. */
+    private volatile PowerSurvey powerSurvey = PowerSurvey.EMPTY;
     /** Whether a tile entity class is one of {@link #FLUID_SOURCE_CLASSES} or extends one. */
     private final Map<Class<?>, Boolean> fluidSourceClasses = new HashMap<Class<?>, Boolean>();
     private int machineScanCooldown;
@@ -259,6 +262,13 @@ public class ClientBotController {
     private long lastHumanInputMs;
     /** The last safety disconnect or death, kept for the companion until it sends an action while connected again. */
     private volatile JsonObject lastInterruption;
+    /**
+     * Machine settings the bot changed and has not yet seen back at their old value, with that value. Players'
+     * automation depends on them, so they are reported until a freshly opened GUI shows them put back. Kept across
+     * tasks, stops, deaths, and reconnects; another server or world clears it.
+     */
+    private final Map<SettingKey, Boolean> settingsLedger = new LinkedHashMap<SettingKey, Boolean>();
+    private String settingsServer;
     /** A safety disconnect is under way; cleared once the world is gone. */
     private boolean leaving;
     /** When the player was first seen dead, or 0 while it lives. */
@@ -459,22 +469,42 @@ public class ClientBotController {
     }
 
     public synchronized void stopAll() {
+        stopTasks(true);
+    }
+
+    /**
+     * Clears the queue. A stopped craft's changed machine settings go back first when asked, by a task of their own;
+     * stopping that task leaves them, as a death or disconnect does, and they are reported.
+     */
+    private void stopTasks(boolean restoreSettings) {
         Minecraft minecraft = Minecraft.getMinecraft();
         if (minecraft != null && minecraft.thePlayer != null) {
             clearOpenCraftingGrid(minecraft, minecraft.thePlayer);
             if (minecraft.thePlayer.openContainer != minecraft.thePlayer.inventoryContainer)
                 minecraft.thePlayer.closeScreen();
         }
+        List<ClientTask> restores = new ArrayList<ClientTask>();
         for (ClientTask task : tasks) {
             TrackedAction action = trackedAction(task);
-            String left = leftBehind(task.multiblock);
+            String left = leftBehind(task);
+            if (restoreSettings && task.kind == TaskKind.CRAFT && hasChangedSettings(task)) {
+                // Tracked like an action, so the companion sees the bot at work and what became of it.
+                ClientTask restore = ClientTask.restore(task.configuredMachine);
+                restore.actionId = "restore-" + java.util.UUID.randomUUID();
+                recordAction(new TrackedAction(restore.actionId, "restore"));
+                restores.add(restore);
+                left = "the bot first goes back to put back the settings it changed on the machine at "
+                    + task.configuredMachine
+                    + (left == null ? "" : "; until then: " + left);
+            }
             if (action != null) action.cancel("Stopped by user" + (left == null ? "" : "; " + left));
             if (left != null && minecraft != null && minecraft.thePlayer != null) minecraft.thePlayer
                 .addChatComponentMessage(new ChatComponentText("[GTNH AI Bot] Stopped part way: " + left));
         }
         tasks.clear();
+        tasks.addAll(restores);
         navigator.reset();
-        controlSource = "idle";
+        controlSource = restores.isEmpty() ? "idle" : "restore";
         controlRevision++;
     }
 
@@ -518,6 +548,8 @@ public class ClientBotController {
             if (activeAction != null) root.add("activeAction", activeAction.toJson());
         }
         if (lastInterruption != null) root.add("lastInterruption", lastInterruption);
+        String left = settingsLeftBehind();
+        if (left != null) root.addProperty("leftBehind", left);
         if (!connected) return root.toString();
         root.addProperty("player", mc.thePlayer.getCommandSenderName());
         root.addProperty("x", MathHelper.floor_double(mc.thePlayer.posX));
@@ -558,6 +590,12 @@ public class ClientBotController {
         root.add("storage", storageJson(mc.thePlayer));
         root.add("storageSummary", storage.summaryJson(System.currentTimeMillis()));
         root.add("machines", machinesJson(mc.thePlayer));
+        root.add(
+            "power",
+            powerSurvey.toJson(
+                MathHelper.floor_double(mc.thePlayer.posX),
+                MathHelper.floor_double(mc.thePlayer.posZ),
+                powerSupplies(mc.thePlayer)));
         return root.toString();
     }
 
@@ -626,6 +664,82 @@ public class ClientBotController {
     }
 
     /**
+     * Ranked ways to power a line drawing euPerTick at the voltage tier, from the power survey, the tanks and chests
+     * the bot has read, and the fuels and fluid recipes of the recipe index.
+     */
+    public synchronized String powerPlan(long euPerTick, String voltage) {
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc == null || mc.thePlayer == null || mc.theWorld == null) return "POWER code=NO_WORLD";
+        int tier = PowerTiers.parse(voltage);
+        if (tier < 0) return "POWER unknown voltage " + voltage + "; use a tier name such as LV or MV";
+        if (euPerTick <= 0) return "POWER euPerTick must be positive";
+        if (!recipeIndex.isReady())
+            return "POWER the recipe index, which holds fuel values and fluid recipes, is " + recipeIndex.getState()
+                .name()
+                .toLowerCase(Locale.ROOT) + " (" + recipeIndex.size() + " recipes so far); try again when it is ready";
+        // Formed multiblocks count with the EU/t their hatches allow; a controller alone is no machine yet.
+        Set<BlockPos> controllers = new HashSet<BlockPos>();
+        Map<String, Long> maps = new HashMap<String, Long>();
+        for (GregTechMultiblocks.Multiblock multiblock : multiblocks) {
+            controllers.add(new BlockPos(multiblock.x, multiblock.y, multiblock.z));
+            if (multiblock.euPerTick > 0)
+                for (String map : multiblock.recipeMaps) maxVoltage(maps, map, multiblock.euPerTick);
+        }
+        for (GregTechMachines.Machine machine : machines)
+            if (!controllers.contains(new BlockPos(machine.x, machine.y, machine.z)))
+                for (String map : machine.recipeMaps) maxVoltage(maps, map, machine.voltage);
+        List<PowerPlanner.Generator> generators = powerSurvey.generators();
+        return PowerPlanner.describe(
+            euPerTick,
+            tier,
+            PowerPlanner
+                .plan(euPerTick, tier, powerSupplies(mc.thePlayer), maps, generators, recipeIndex.getPowerCatalog()),
+            generators,
+            3800);
+    }
+
+    private static void maxVoltage(Map<String, Long> maps, String map, long voltage) {
+        Long known = maps.get(map);
+        if (known == null || known.longValue() < voltage) maps.put(map, Long.valueOf(voltage));
+    }
+
+    /** The base's fluids as the power survey sees them, with the GT tanks the bot has read and fluid in chests. */
+    private List<PowerPlanner.Supply> powerSupplies(EntityClientPlayerMP player) {
+        List<PowerSurvey.Reading> readings = new ArrayList<PowerSurvey.Reading>();
+        for (BlockPos at : storageTanks) {
+            TankReading tank = machineTanks.get(at);
+            if (tank != null && tank.fluid != null)
+                readings.add(new PowerSurvey.Reading(at.x, at.y, at.z, tank.fluid, tank.amount));
+        }
+        Map<String, Long> contained = new HashMap<String, Long>();
+        for (StorageMemory.Chest chest : usableChests(player))
+            for (Map.Entry<StackKey, Integer> entry : chest.items.entrySet()) {
+                Object item = Item.itemRegistry.getObject(
+                    entry.getKey()
+                        .getItemId());
+                if (!(item instanceof Item) || entry.getKey()
+                    .getNbt()
+                    .length() > 0) continue;
+                FluidStack fluid = containedFluid(
+                    new ItemStack(
+                        (Item) item,
+                        1,
+                        entry.getKey()
+                            .getDamage()));
+                if (fluid == null) continue;
+                String name = fluid.getFluid()
+                    .getName();
+                Long known = contained.get(name);
+                contained.put(
+                    name,
+                    Long.valueOf(
+                        (known == null ? 0L : known.longValue()) + (long) fluid.amount * entry.getValue()
+                            .intValue()));
+            }
+        return powerSurvey.supplies(readings, contained);
+    }
+
+    /**
      * The highest voltage among the usable machines of each recipe map, leaving out those a craft found unusable, and
      * when asked only those inside a running cleanroom.
      */
@@ -675,12 +789,14 @@ public class ClientBotController {
         for (Map.Entry<BlockPos, GregTechMachines.Cleanroom> room : cleanrooms.entrySet())
             if (!inScanArea(room.getKey().x, room.getKey().z, playerChunkX, playerChunkZ))
                 rooms.put(room.getKey(), room.getValue());
+        PowerSurvey.Scan powerScan = powerSurvey.rescan(playerChunkX, playerChunkZ, CHEST_SCAN_RADIUS_CHUNKS);
         List loaded = mc.theWorld.loadedTileEntityList;
         for (int i = 0; i < loaded.size(); i++) {
             Object o = loaded.get(i);
             if (!(o instanceof TileEntity)) continue;
             TileEntity tile = (TileEntity) o;
             if (!inScanArea(tile.xCoord, tile.zCoord, playerChunkX, playerChunkZ)) continue;
+            powerScan.visit(tile);
             GregTechMachines.Cleanroom room = GregTechMachines.cleanroom(tile);
             if (room != null) {
                 rooms.put(new BlockPos(tile.xCoord, tile.yCoord, tile.zCoord), room);
@@ -715,6 +831,7 @@ public class ClientBotController {
         fluidSources = sources;
         storageTanks = tanks;
         cleanrooms = rooms;
+        powerSurvey = powerScan.finish();
     }
 
     private static boolean inScanArea(int x, int z, int playerChunkX, int playerChunkZ) {
@@ -732,6 +849,7 @@ public class ClientBotController {
         fluidSources = Collections.emptyList();
         storageTanks = Collections.emptyList();
         cleanrooms = Collections.emptyMap();
+        powerSurvey = PowerSurvey.EMPTY;
         machineTanks.clear();
     }
 
@@ -1545,11 +1663,14 @@ public class ClientBotController {
         } catch (Exception ex) {
             String why = ex.getMessage() == null ? ex.getClass()
                 .getSimpleName() : ex.getMessage();
-            // A multiblock run still takes back its inputs and switches the controller on first.
-            if (task.multiblock != null) keep = failCraft(mc.thePlayer, task, why);
+            // A multiblock run still takes back its inputs and switches the controller on first, and changed machine
+            // settings still go back.
+            if (task.multiblock != null || task.kind == TaskKind.CRAFT && hasChangedSettings(task))
+                keep = failCraft(mc.thePlayer, task, why);
             else {
                 keep = false;
-                if (tracked != null) tracked.fail(why);
+                if (task.kind == TaskKind.RESTORE) failTask(mc.thePlayer, task, withLeftBehind(why));
+                else if (tracked != null) tracked.fail(why);
             }
         }
         if (!keep) {
@@ -1561,7 +1682,7 @@ public class ClientBotController {
             synchronized (this) {
                 tasks.poll();
                 // The bot stays wherever the companion's task left it, so safety keeps watching from here.
-                if (task.actionId != null) markCompanionAction();
+                if (task.actionId != null && task.kind != TaskKind.RESTORE) markCompanionAction();
                 navigator.reset();
                 if (tasks.isEmpty()) controlSource = "idle";
             }
@@ -1648,6 +1769,8 @@ public class ClientBotController {
             return runCraft(mc, player, task);
         }
         if (task.kind == TaskKind.EAT) return runEat(mc, player, task);
+        if (task.kind == TaskKind.CONFIGURE) return runConfigure(mc, player, task);
+        if (task.kind == TaskKind.RESTORE) return runRestore(mc, player, task);
         if (task.kind == TaskKind.COMMAND) {
             if (task.chatMark < 0) {
                 task.chatMark = chatLog.mark();
@@ -1666,9 +1789,12 @@ public class ClientBotController {
     }
 
     private boolean runCraft(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
-        if (countByQuery(player, task.itemQuery) >= task.targetCount) {
-            return false;
-        }
+        // Reaching the target ends the craft only between steps, and counts as leaving the machine whose settings it
+        // changed: a step part way still takes back what it loaded and switches its multiblock back on first.
+        boolean reached = !stepInProgress(task) && countByQuery(player, task.itemQuery) >= task.targetCount;
+        if (task.configuredMachine != null && (reached || leavingConfiguredMachine(task)))
+            return putBackSettings(mc, player, task);
+        if (reached) return false;
         if (task.craftPhase == CraftPhase.NEW) refreshStaleRecipeIndex();
         if (recipeIndex.getState() == LiveRecipeIndex.State.FAILED)
             return failCraft(player, task, "Recipe indexing failed: " + recipeIndex.getError());
@@ -2557,9 +2683,15 @@ public class ClientBotController {
         interruption.addProperty("z", MathHelper.floor_double(mc.thePlayer.posZ));
         interruption.addProperty("dimension", mc.theWorld.provider.dimensionId);
         synchronized (this) {
-            ClientTask active = tasks.peek();
-            if (active != null && active.actionId != null) interruption.addProperty("actionId", active.actionId);
-            String left = active == null ? null : leftBehind(active.multiblock);
+            // An eat queued ahead of the action has no ID and no multiblock: look past it.
+            ClientTask acting = null;
+            String left = null;
+            for (ClientTask queued : tasks) {
+                if (acting == null && queued.actionId != null) acting = queued;
+                if (left == null) left = leftBehind(queued.multiblock);
+            }
+            if (acting != null) interruption.addProperty("actionId", acting.actionId);
+            left = left == null ? settingsLeftBehind() : withLeftBehind(left);
             if (left != null) interruption.addProperty("leftBehind", left);
         }
         return interruption;
@@ -2569,10 +2701,10 @@ public class ClientBotController {
     private synchronized void abandonTasks(String reason) {
         for (ClientTask pending : tasks) {
             TrackedAction action = trackedAction(pending);
-            String left = leftBehind(pending.multiblock);
+            String left = leftBehind(pending);
             if (action != null) action.fail(reason + (left == null ? "" : "; " + left));
         }
-        stopAll();
+        stopTasks(false);
     }
 
     /**
@@ -3047,6 +3179,7 @@ public class ClientBotController {
      * when the step is done.
      */
     private boolean runMachineStep(Minecraft mc, EntityClientPlayerMP player, ClientTask task, CraftPlan.Step step) {
+        if (task.executionStage == CraftExecutionStage.SWITCH_OFF_OUTPUT) return switchOffOutput(mc, player, task);
         RecipeDefinition recipe = step.getRecipe();
         MachineRecipe machine = recipe.getMachine();
         Map<Integer, Slot> slots = machineSlots(player);
@@ -3103,8 +3236,9 @@ public class ClientBotController {
                     task,
                     "Every reachable " + machine.getRecipeMap()
                         + " machine"
-                        + (task.autoOutputMachines == task.unusableMachines.size() ? " outputs items automatically"
-                            : " is busy, outputs items automatically, or did not run (usually no power or steam)")
+                        + (task.autoOutputMachines == task.unusableMachines.size()
+                            ? " outputs automatically and could not be switched off"
+                            : " is busy, outputs automatically, or did not run (usually no power or steam)")
                         + "; planning a route without them");
             }
             if (player.openContainer != player.inventoryContainer) player.closeScreen();
@@ -3122,9 +3256,11 @@ public class ClientBotController {
                 recipe.getId() + " needs " + ingredients.size() + " input slots; the machine has " + layout.inputCount);
             // The GUI syncs the machine's settings over its first ticks.
             if (task.machineOpenTicks++ < MACHINE_SYNC_TICKS) return true;
-            // A running machine or someone else's inputs mean the machine is in use, and one that pushes its output
-            // into pipes would lose the result: try the next one.
-            boolean autoOutput = GregTechMachines.outputsAutomatically(tile);
+            // A running machine or someone else's inputs mean the machine is in use: try the next one. One that pushes
+            // its output into pipes would lose the result; the bot switches that off for the run, unless the machine
+            // has no button for it or the setting is not known to be on.
+            GregTechMachines.Setting pushing = pushingSetting(tile, recipe);
+            boolean autoOutput = pushing != null && !Boolean.TRUE.equals(GregTechMachines.setting(tile, pushing));
             if (autoOutput || GregTechMachines.isActive(tile)
                 || firstStack(slots, layout.firstInput, layout.inputCount) != null) {
                 if (autoOutput) task.autoOutputMachines++;
@@ -3134,6 +3270,25 @@ public class ClientBotController {
                 return true;
             }
             TankReading tanks = rememberTank(task.machine, player.openContainer);
+            if (pushing != null) {
+                // A machine that outputs automatically belongs to someone's line. The bot runs it only while nothing of
+                // the line is in it, so all it ever takes out is its own.
+                String held = firstStack(slots, layout.firstOutput, layout.outputCount) != null ? "items in its output"
+                    : tanks.fluid != null || tanks.outFluid != null ? "fluid in its tanks" : null;
+                if (held != null) {
+                    updateAction(
+                        task,
+                        "processing",
+                        "The machine at " + task.machine
+                            + " outputs automatically and holds "
+                            + held
+                            + " of its line, so the bot leaves it alone; trying another one");
+                    task.unusableMachines.add(task.machine);
+                    task.machine = null;
+                    closeMachine(mc, player);
+                    return true;
+                }
+            }
             if (tankRank(tanks, true, machine, 0, false) < 0) {
                 Boolean draining = drainBlockingTank(mc, player, task, slots, layout, tanks, machine);
                 if (draining != null) return draining.booleanValue();
@@ -3151,6 +3306,16 @@ public class ClientBotController {
                     task,
                     "The inventory is full; cannot empty the output of the machine at " + task.machine);
                 containerSync.click(mc, player.openContainer.windowId, leftover.slotNumber, 0, 1);
+                return true;
+            }
+            if (pushing != null) {
+                task.settingJob = new SettingJob(task.machine, pushing, false);
+                task.configuredMachine = task.machine;
+                task.executionStage = CraftExecutionStage.SWITCH_OFF_OUTPUT;
+                updateAction(
+                    task,
+                    "configuring",
+                    "Switching off the " + pushing.label + " of the machine at " + task.machine + " for the run");
                 return true;
             }
             task.machineInputs = new LinkedHashMap<IngredientRequirement, Integer>();
@@ -3234,7 +3399,14 @@ public class ClientBotController {
             if (drawing != null) return drawing.booleanValue();
         }
         int window = player.openContainer.windowId;
-        Slot output = firstStack(slots, layout.firstOutput, layout.outputCount);
+        Slot output = lineRun(task)
+            ? ownOutput(
+                slots,
+                layout,
+                recipe,
+                heldCount(player, recipe.getOutput()) - task.outputCountBefore,
+                step.getCrafts() * recipe.getOutputCount())
+            : firstStack(slots, layout.firstOutput, layout.outputCount);
         if (output != null) {
             // Collect as outputs appear, so a full output slot never pauses the machine. A machine making several
             // crafts fills it again and again; only answered clicks that took nothing mean there is no room.
@@ -3279,7 +3451,9 @@ public class ClientBotController {
         int produced = heldCount(player, recipe.getOutput()) - task.outputCountBefore;
         boolean active = GregTechMachines.isActive(tile);
         if (loaded && produced >= expected && !active) {
-            Slot leftover = firstStack(slots, layout.firstInput, layout.inputCount);
+            // On a line's machine only what the recipe keeps, such as a mold, is the bot's to take back.
+            Slot leftover = lineRun(task) ? ownInput(slots, layout, task.machineInputs, true)
+                : firstStack(slots, layout.firstInput, layout.inputCount);
             if (leftover != null) {
                 if (++task.collectAttempts > 3) return failCraft(
                     player,
@@ -3315,7 +3489,7 @@ public class ClientBotController {
                 .pow(1.0D - (double) recipe.getOutputChance() / RecipeDefinition.CERTAIN, step.getCrafts());
             if (produced > 0 || nothing >= UNLUCKY_ENOUGH)
                 return replanShortfall(mc, player, task, slots, layout, recipe, produced, expected);
-            takeBackInputs(mc, player, slots, layout);
+            takeBackInputs(mc, player, task, slots, layout);
             player.closeScreen();
             String why = "The machine at " + task.machine
                 + " made no "
@@ -3332,7 +3506,7 @@ public class ClientBotController {
             // The client cannot see a machine's power or steam, but a machine that never starts, or stops without
             // making anything, tells the same: use another. For a cleanroom recipe the cleanroom is the likely cause,
             // so the machine stays usable for other recipes.
-            takeBackInputs(mc, player, slots, layout);
+            takeBackInputs(mc, player, task, slots, layout);
             player.closeScreen();
             if (machine.needsCleanroom()) task.cleanroomRefused.add(task.machine);
             else {
@@ -3830,24 +4004,20 @@ public class ClientBotController {
         RecipeDefinition recipe) {
         boolean on = run.stage == MultiblockStage.POWER_ON;
         if (!on || run.poweredOff) {
-            if (run.switchStep == SWITCH_CLICKED) {
-                if (run.waitTicks++ < MULTIBLOCK_SWITCH_TICKS) return true;
-                run.switchStep = SWITCH_REREAD;
-                run.opened = null;
-            } else if (run.switchStep == SWITCH_START) {
-                run.switchStep = SWITCH_READ;
-                run.opened = null;
-            }
+            SettingSwitch.Next next = run.powerSwitch.next();
+            if (next == SettingSwitch.Next.WAIT) return true;
+            if (next == SettingSwitch.Next.REOPEN) run.opened = null;
             Boolean opening = openPart(mc, player, task, run, run.controller);
             if (opening != null) return opening.booleanValue();
             TileEntity tile = mc.theWorld.getTileEntity(run.controller.x, run.controller.y, run.controller.z);
-            if (GregTechMultiblocks.isAllowedToWork(tile) != on) {
-                if (run.switchStep == SWITCH_REREAD) return endMultiblock(
-                    mc,
-                    player,
-                    task,
-                    MultiblockEnding.FAILED,
-                    "The " + run.name + " did not switch " + (on ? "back on" : "off"));
+            SettingSwitch.Result read = run.powerSwitch.read(GregTechMultiblocks.isAllowedToWork(tile) == on);
+            if (read == SettingSwitch.Result.FAILED) return endMultiblock(
+                mc,
+                player,
+                task,
+                MultiblockEnding.FAILED,
+                "The " + run.name + " did not switch " + (on ? "back on" : "off"));
+            if (read == SettingSwitch.Result.CLICK) {
                 if (!GregTechMultiblocks.clickPowerSwitch(player.openContainer, tile)) return endMultiblock(
                     mc,
                     player,
@@ -3856,11 +4026,9 @@ public class ClientBotController {
                     "The " + run.name + " shows no power button the bot can find");
                 // Counted as off from the click on, so every way out tries to switch it back on.
                 if (!on) run.poweredOff = true;
-                run.switchStep = SWITCH_CLICKED;
-                run.waitTicks = 0;
+                run.powerSwitch.clicked();
                 return true;
             }
-            run.switchStep = SWITCH_START;
             run.waitTicks = 0;
             run.poweredOff = !on;
         }
@@ -4223,7 +4391,7 @@ public class ClientBotController {
             slots,
             layout,
             made + "; stopped after " + MAX_CHANCE_ROUNDS + " more rounds so the stock is not used up; craft again");
-        takeBackInputs(mc, player, slots, layout);
+        takeBackInputs(mc, player, task, slots, layout);
         rememberTank(task.machine, player.openContainer);
         task.machine = null;
         task.unusableMachines.clear();
@@ -4250,7 +4418,7 @@ public class ClientBotController {
         run.stage = run.busLoaded ? MultiblockStage.TAKE_BACK : MultiblockStage.POWER_ON;
         // The failure may have closed the GUI or used up the wait for the server: start both afresh.
         run.opened = null;
-        run.switchStep = SWITCH_START;
+        run.powerSwitch.reset();
         run.waitTicks = 0;
         task.phaseWaitTicks = 0;
         task.collectAttempts = 0;
@@ -4263,6 +4431,254 @@ public class ClientBotController {
         String bus = run.busLoaded ? "inputs were left in the input bus at " + run.bus + " of the " + run.name : null;
         String off = run.poweredOff ? "the " + run.name + " at " + run.controller + " may still be switched off" : null;
         return bus == null ? off : off == null ? bus : bus + "; " + off;
+    }
+
+    /**
+     * What the bot left changed in the world, for a task stopped part way: its multiblock's state, and every machine
+     * setting the bot changed and has not seen put back. Null when nothing is.
+     */
+    private String leftBehind(ClientTask task) {
+        String multiblock = leftBehind(task.multiblock);
+        String settings = settingsLeftBehind();
+        return multiblock == null ? settings : settings == null ? multiblock : multiblock + "; " + settings;
+    }
+
+    /** The ledger as "the item auto-output of the machine at x,y,z may still be off", or null when it is empty. */
+    private String settingsLeftBehind() {
+        if (settingsLedger.isEmpty()) return null;
+        StringBuilder text = new StringBuilder();
+        for (Map.Entry<SettingKey, Boolean> changed : settingsLedger.entrySet())
+            text.append(text.length() == 0 ? "the " : "; the ")
+                .append(changed.getKey().setting.label)
+                .append(" of the machine at ")
+                .append(changed.getKey().at)
+                .append(changed.getKey().dimension == 0 ? "" : " in dimension " + changed.getKey().dimension)
+                .append(" may still be ")
+                .append(onOff(!changed.getValue()));
+        return text.toString();
+    }
+
+    private String withLeftBehind(String message) {
+        String left = settingsLeftBehind();
+        return left == null ? message : message + "; " + left;
+    }
+
+    /** The settings the bot changed on the machine in this dimension, with the value each had, in ledger order. */
+    private Map<GregTechMachines.Setting, Boolean> changedAt(Minecraft mc, BlockPos at) {
+        Map<GregTechMachines.Setting, Boolean> changed = new LinkedHashMap<GregTechMachines.Setting, Boolean>();
+        if (at == null || mc == null || mc.theWorld == null) return changed;
+        for (Map.Entry<SettingKey, Boolean> entry : settingsLedger.entrySet())
+            if (entry.getKey().dimension == mc.theWorld.provider.dimensionId && entry.getKey().at.equals(at))
+                changed.put(entry.getKey().setting, entry.getValue());
+        return changed;
+    }
+
+    /** Whether the craft changed settings of its machine that are not back yet. */
+    private boolean hasChangedSettings(ClientTask task) {
+        return task.configuredMachine != null && !changedAt(Minecraft.getMinecraft(), task.configuredMachine).isEmpty();
+    }
+
+    private static String onOff(boolean value) {
+        return value ? "on" : "off";
+    }
+
+    /**
+     * Walks to the machine, opens its GUI and sets the setting with a click on its button, as a player does. Only a
+     * GregTech machine with that setting is clicked. Every value is read from a freshly opened GUI, so only the
+     * server's word counts: a click enters the setting in the ledger, and a reading that shows its original value
+     * again takes it out.
+     */
+    private SettingState runSettingJob(Minecraft mc, EntityClientPlayerMP player, SettingJob job) {
+        BlockPos at = job.machine;
+        SettingSwitch.Next next = job.change.next();
+        if (next == SettingSwitch.Next.WAIT) return SettingState.WORKING;
+        if (next == SettingSwitch.Next.REOPEN) {
+            if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
+            job.openTicks = 0;
+            job.syncTicks = 0;
+        }
+        TileEntity tile = mc.theWorld.getTileEntity(at.x, at.y, at.z);
+        if (player.openContainer == player.inventoryContainer) {
+            PlayerNavigator.Step approach = approachBlock(mc, player, at.x, at.y, at.z);
+            if (approach == PlayerNavigator.Step.MOVING) return SettingState.WORKING;
+            if (approach == PlayerNavigator.Step.FAILED)
+                return job.fail("Cannot reach the machine at " + at + ": " + navigator.getFailure());
+            if (GregTechMachines.setting(tile, job.setting) == null)
+                return job.fail("The block at " + at + " is not a GregTech machine with " + job.setting.label);
+            if (job.openTicks % 40 == 0) {
+                holdHarmlessItem(player);
+                useOrPlace(mc, player, at.x, at.y, at.z, openSide(mc, at));
+            }
+            if (++job.openTicks > MAX_OPEN_WAIT_TICKS) return job.fail("Could not open the machine at " + at);
+            return SettingState.WORKING;
+        }
+        if (job.syncTicks++ < MULTIBLOCK_SYNC_TICKS) return SettingState.WORKING;
+        Boolean value = GregTechMachines.setting(tile, job.setting);
+        if (value == null)
+            return job.fail("The block at " + at + " is not a GregTech machine with " + job.setting.label);
+        SettingKey key = new SettingKey(mc.theWorld.provider.dimensionId, at, job.setting);
+        if (value.equals(settingsLedger.get(key))) settingsLedger.remove(key);
+        SettingSwitch.Result read = job.change.read(value.booleanValue() == job.value);
+        if (read == SettingSwitch.Result.DONE) return SettingState.DONE;
+        if (read == SettingSwitch.Result.FAILED) {
+            job.failure = "The machine at " + at + " did not switch its " + job.setting.label + " " + onOff(job.value);
+            return SettingState.UNCHANGED;
+        }
+        // A player's request never changes a machine at work: switching a controller off would stop its recipe.
+        if (job.leavesRunningMachines && GregTechMachines.isActive(tile)) return job.fail(
+            "The machine at " + at
+                + " is running, so the bot leaves its "
+                + job.setting.label
+                + " "
+                + onOff(!job.value));
+        if (!GregTechMachines.clickSetting(player.openContainer, tile, job.setting))
+            return job.fail("The machine at " + at + " shows no " + job.setting.label + " button the bot can find");
+        // Counted as changed from the click on, so every way out tries to put it back.
+        if (!settingsLedger.containsKey(key)) settingsLedger.put(key, value);
+        job.change.clicked();
+        return SettingState.CLICKED;
+    }
+
+    /**
+     * Runs a configure action, which changes a setting for good: the player asked for it, so the bot no longer owes
+     * the machine its old value.
+     */
+    private boolean runConfigure(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        if (task.settingJob == null) {
+            task.settingJob = new SettingJob(new BlockPos(task.x, task.y, task.z), task.setting, task.settingValue);
+            task.settingJob.leavesRunningMachines = true;
+        }
+        SettingJob job = task.settingJob;
+        SettingState state = runSettingJob(mc, player, job);
+        if (state == SettingState.WORKING || state == SettingState.CLICKED) return true;
+        if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
+        if (state != SettingState.DONE) return failTask(player, task, job.failure);
+        settingsLedger.remove(new SettingKey(mc.theWorld.provider.dimensionId, job.machine, job.setting));
+        TrackedAction action = trackedAction(task);
+        if (action != null) action
+            .complete("The " + job.setting.label + " of the machine at " + job.machine + " is " + onOff(job.value));
+        return false;
+    }
+
+    /**
+     * Puts back, one at a time, the settings the ledger holds for the task's configured machine. Returns null while it
+     * works and once all are back, when the task's configured machine is cleared, else why one could not be.
+     */
+    private String restoreSettings(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        Map<GregTechMachines.Setting, Boolean> changed = changedAt(mc, task.configuredMachine);
+        if (changed.isEmpty()) {
+            if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
+            task.configuredMachine = null;
+            task.restoreJob = null;
+            return null;
+        }
+        Map.Entry<GregTechMachines.Setting, Boolean> next = changed.entrySet()
+            .iterator()
+            .next();
+        SettingJob job = task.restoreJob;
+        // The job in hand only counts when it restores exactly this setting, whatever ran before it.
+        if (job == null || !job.machine.equals(task.configuredMachine)
+            || job.setting != next.getKey()
+            || job.value != next.getValue()) {
+            job = new SettingJob(task.configuredMachine, next.getKey(), next.getValue());
+            task.restoreJob = job;
+            updateAction(
+                task,
+                "restoring",
+                "Switching the " + job.setting.label
+                    + " of the machine at "
+                    + job.machine
+                    + " back "
+                    + onOff(job.value));
+        }
+        SettingState state = runSettingJob(mc, player, job);
+        if (state == SettingState.WORKING || state == SettingState.CLICKED) return null;
+        task.restoreJob = null;
+        // Done means a fresh GUI showed the old value, which took it out of the ledger.
+        return state == SettingState.DONE ? null : job.failure;
+    }
+
+    /** Runs the task that puts back what a stopped craft changed. */
+    private boolean runRestore(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        String failed = restoreSettings(mc, player, task);
+        if (failed != null) return failTask(player, task, withLeftBehind(failed));
+        if (task.configuredMachine != null) return true;
+        TrackedAction action = trackedAction(task);
+        if (action != null)
+            action.complete("Put back the settings of the machine at " + task.x + "," + task.y + "," + task.z);
+        return false;
+    }
+
+    /**
+     * Whether the craft is done with the machine whose settings it changed: it chose another, left the step, or
+     * failed. The settings then go back before anything else.
+     */
+    private static boolean leavingConfiguredMachine(ClientTask task) {
+        return task.configuredMachine != null
+            && (task.failureAfterRestore != null || task.craftPhase != CraftPhase.EXECUTING
+                || !task.configuredMachine.equals(task.machine));
+    }
+
+    /**
+     * Whether a step is part way, with the bot's items in a station or its multiblock or machine settings changed:
+     * reaching the target ends the craft only after the step has taken back its items and switched things back.
+     */
+    private static boolean stepInProgress(ClientTask task) {
+        return task.craftPhase == CraftPhase.EXECUTING
+            && (task.multiblock != null || task.executionStage != CraftExecutionStage.PREPARE_STATION);
+    }
+
+    /** Puts the craft's changed settings back; a failure to do so ends the craft, naming what was left. */
+    private boolean putBackSettings(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        String failed = restoreSettings(mc, player, task);
+        String why = task.failureAfterRestore;
+        if (failed != null) {
+            task.configuredMachine = null;
+            task.failureAfterRestore = null;
+            return failCraft(player, task, (why == null ? "" : why + "; then: ") + failed);
+        }
+        if (task.configuredMachine != null || why == null) return true;
+        task.failureAfterRestore = null;
+        return failCraft(player, task, why);
+    }
+
+    /**
+     * The auto-output that would push the step's output out of the machine, where the bot cannot collect it, or null:
+     * item auto-output for any recipe, fluid auto-output for a fluid the bot draws into containers.
+     */
+    private static GregTechMachines.Setting pushingSetting(TileEntity tile, RecipeDefinition recipe) {
+        if (GregTechMachines.outputsAutomatically(tile)) return GregTechMachines.Setting.ITEM_AUTO_OUTPUT;
+        return recipe.getOutputContainer() != null && GregTechMachines.outputsFluidsAutomatically(tile)
+            ? GregTechMachines.Setting.FLUID_AUTO_OUTPUT
+            : null;
+    }
+
+    /**
+     * Whether the step runs on a machine of someone's line, whose auto-output the bot switched off: there it takes only
+     * the recipe's output and its own ingredients, since anything else in the machine is the line's.
+     */
+    private static boolean lineRun(ClientTask task) {
+        return task.machine != null && task.machine.equals(task.configuredMachine);
+    }
+
+    /**
+     * Switches off an auto-output of the step's machine, then checks the machine again from a fresh GUI. A machine
+     * that keeps its setting is left for another.
+     */
+    private boolean switchOffOutput(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        SettingJob job = task.settingJob;
+        SettingState state = runSettingJob(mc, player, job);
+        if (state == SettingState.WORKING || state == SettingState.CLICKED) return true;
+        task.settingJob = null;
+        task.executionStage = CraftExecutionStage.PREPARE_STATION;
+        task.machineOpenTicks = 0;
+        if (state == SettingState.DONE) return true;
+        task.autoOutputMachines++;
+        task.unusableMachines.add(task.machine);
+        task.machine = null;
+        closeMachine(mc, player);
+        updateAction(task, "processing", job.failure + "; trying another one");
+        return true;
     }
 
     private boolean finishMultiblock(Minecraft mc, EntityClientPlayerMP player, ClientTask task,
@@ -4355,23 +4771,61 @@ public class ClientBotController {
     /** Takes back what is left in the machine's inputs, so a failed step strands nothing, then fails the craft. */
     private boolean failMachine(Minecraft mc, EntityClientPlayerMP player, ClientTask task, Map<Integer, Slot> slots,
         GregTechMachines.Layout layout, String message) {
-        takeBackInputs(mc, player, slots, layout);
+        takeBackInputs(mc, player, task, slots, layout);
         player.closeScreen();
         return failCraft(player, task, message);
     }
 
-    private void takeBackInputs(Minecraft mc, EntityClientPlayerMP player, Map<Integer, Slot> slots,
+    private void takeBackInputs(Minecraft mc, EntityClientPlayerMP player, ClientTask task, Map<Integer, Slot> slots,
         GregTechMachines.Layout layout) {
         // Closing the GUI with something held drops it on the ground.
         ItemStack held = player.inventory.getItemStack();
         Slot free = held == null ? null : cursorDestination(player, held);
         if (free != null) containerSync.click(mc, player.openContainer.windowId, free.slotNumber, 0, 0);
         if (layout == null) return;
+        boolean lineRun = lineRun(task);
         for (int i = 0; i < layout.inputCount; i++) {
             Slot slot = slots.get(Integer.valueOf(layout.firstInput + i));
-            if (slot != null && slot.getStack() != null)
+            // On a line's machine, items that are none of the run's ingredients are the line's.
+            if (slot != null && slot.getStack() != null
+                && (!lineRun || ingredientOf(task.machineInputs, slot.getStack(), false) != null))
                 containerSync.click(mc, player.openContainer.windowId, slot.slotNumber, 0, 1);
         }
+    }
+
+    /**
+     * The first output slot holding the recipe's output, as long as taking it leaves the run within what it can have
+     * made; the run's other outputs, and anything more, may be the line's and stay for its auto-output.
+     */
+    private Slot ownOutput(Map<Integer, Slot> slots, GregTechMachines.Layout layout, RecipeDefinition recipe,
+        int produced, int mostMade) {
+        for (int i = layout.firstOutput; i < layout.firstOutput + layout.outputCount; i++) {
+            Slot slot = slots.get(Integer.valueOf(i));
+            ItemStack stack = slot == null ? null : slot.getStack();
+            if (stack != null && recipe.getOutput()
+                .matches(craftingKey(stack)) && produced + stack.stackSize <= mostMade) return slot;
+        }
+        return null;
+    }
+
+    /** The first input slot holding one of the run's ingredients, only those the recipe keeps when asked, or null. */
+    private Slot ownInput(Map<Integer, Slot> slots, GregTechMachines.Layout layout,
+        Map<IngredientRequirement, Integer> inputs, boolean keptOnly) {
+        for (int i = layout.firstInput; i < layout.firstInput + layout.inputCount; i++) {
+            Slot slot = slots.get(Integer.valueOf(i));
+            if (slot != null && slot.getStack() != null && ingredientOf(inputs, slot.getStack(), keptOnly) != null)
+                return slot;
+        }
+        return null;
+    }
+
+    private IngredientRequirement ingredientOf(Map<IngredientRequirement, Integer> inputs, ItemStack stack,
+        boolean keptOnly) {
+        if (inputs == null) return null;
+        for (IngredientRequirement ingredient : inputs.keySet())
+            if ((!keptOnly || !ingredient.isConsumed()) && matchesAny(ingredient.getAlternatives(), craftingKey(stack)))
+                return ingredient;
+        return null;
     }
 
     /** The open GUI's machine slots by machine inventory index; empty when no GregTech machine GUI is open. */
@@ -5094,6 +5548,17 @@ public class ClientBotController {
             message = (run.message == null ? "" : run.message + "; then: ") + message
                 + (left == null ? "" : "; " + left);
         }
+        if (hasChangedSettings(task)) {
+            // Every other failure first puts back the machine settings the bot changed; one while doing so, or a
+            // second failure meanwhile, ends the craft, naming what was left.
+            if (task.failureAfterRestore == null) {
+                task.failureAfterRestore = message;
+                return true;
+            }
+            message = task.failureAfterRestore + "; then: " + message;
+        }
+        task.configuredMachine = null;
+        message = withLeftBehind(message);
         TrackedAction action = trackedAction(task);
         if (action != null) action.fail(message);
         player.addChatComponentMessage(new ChatComponentText("[GTNH AI Bot] Craft failed: " + message));
@@ -5481,6 +5946,11 @@ public class ClientBotController {
                 System.currentTimeMillis());
             storageServer = server;
             forgetMachines();
+            // Leaving and rejoining the same server keeps the ledger: those machines still need their settings.
+            if (!server.equals(settingsServer)) {
+                settingsLedger.clear();
+                settingsServer = server;
+            }
             chestScanCooldown = 0;
         }
         if (mc.thePlayer != null && mc.thePlayer.dimension != tankDimension) {
@@ -5847,6 +6317,19 @@ public class ClientBotController {
             if ("eat".equals(sub)) {
                 return ParsedCommand.ok(ClientTask.eat(args.length > 1 ? join(args, 1, args.length - 1) : null));
             }
+            if ("configure".equals(sub) && args.length == 6) {
+                GregTechMachines.Setting setting = GregTechMachines.Setting.byId(args[4]);
+                if (setting == null) return ParsedCommand.error("Unknown machine setting " + args[4]);
+                if (!"true".equals(args[5]) && !"false".equals(args[5]))
+                    return ParsedCommand.error("The setting's value must be true or false");
+                return ParsedCommand.ok(
+                    ClientTask.configure(
+                        parseInt(args[1]),
+                        parseInt(args[2]),
+                        parseInt(args[3]),
+                        setting,
+                        "true".equals(args[5])));
+            }
             if ("craft".equals(sub) && args.length >= 2) {
                 int count = 1;
                 int end = args.length - 1;
@@ -5950,7 +6433,10 @@ public class ClientBotController {
         PLACE,
         CRAFT,
         COMMAND,
-        EAT
+        EAT,
+        CONFIGURE,
+        /** Puts back machine settings a stopped craft changed. */
+        RESTORE
     }
 
     private enum CraftPhase {
@@ -5971,6 +6457,8 @@ public class ClientBotController {
         VERIFY_OUTPUT,
         SMELTING,
         FILL_TANK,
+        /** Switching off an auto-output that would push the step's output away. */
+        SWITCH_OFF_OUTPUT,
         CONFIGURE_MACHINE,
         PROCESSING
     }
@@ -6038,6 +6526,20 @@ public class ClientBotController {
         private int machineOpenTicks;
         private int autoOutputMachines;
         private int refusedMachines;
+        /**
+         * The machine whose auto-output the craft is switching off for its step; what it changed is in the
+         * controller's ledger, and goes back before the bot leaves the machine.
+         */
+        private BlockPos configuredMachine;
+        /** The configure action's or the switch-off's setting change, or null. */
+        private SettingJob settingJob;
+        /** The change putting a setting back; kept apart so no other job is mistaken for it. */
+        private SettingJob restoreJob;
+        /** Why the craft failed while settings were still to be put back; it fails with this once they are. */
+        private String failureAfterRestore;
+        /** What a configure action sets. */
+        private GregTechMachines.Setting setting;
+        private boolean settingValue;
         /** The multiblock running the current GregTech step, or null. */
         private MultiblockRun multiblock;
         /** Why multiblocks cannot run this craft's recipes, by controller, as found while running them. */
@@ -6105,6 +6607,19 @@ public class ClientBotController {
 
         private static ClientTask craft(String q, int c) {
             return new ClientTask(TaskKind.CRAFT, 0, 0, 0, 1, null, q, c);
+        }
+
+        private static ClientTask configure(int x, int y, int z, GregTechMachines.Setting setting, boolean value) {
+            ClientTask task = new ClientTask(TaskKind.CONFIGURE, x, y, z, 1, null, null, 0);
+            task.setting = setting;
+            task.settingValue = value;
+            return task;
+        }
+
+        private static ClientTask restore(BlockPos at) {
+            ClientTask task = new ClientTask(TaskKind.RESTORE, at.x, at.y, at.z, 1, null, null, 0);
+            task.configuredMachine = at;
+            return task;
         }
 
         private String describe() {
@@ -6301,8 +6816,7 @@ public class ClientBotController {
         /** Whether this round's load switches the controller off, as it goes in over several ticks. */
         private boolean powerCycle;
         private boolean poweredOff;
-        /** How far switching the controller has got: one of the SWITCH_ steps. */
-        private int switchStep;
+        private final SettingSwitch powerSwitch = new SettingSwitch();
         private boolean busLoaded;
         private boolean circuitSent;
         private int craftsDone, roundCrafts, fillIndex, waitTicks, runTicks, idleTicks;
@@ -6332,6 +6846,67 @@ public class ClientBotController {
             }
             return parts;
         }
+    }
+
+    /** One machine setting the bot is setting through the machine's GUI. */
+    private static final class SettingJob {
+
+        private final BlockPos machine;
+        private final GregTechMachines.Setting setting;
+        private final boolean value;
+        private final SettingSwitch change = new SettingSwitch();
+        /** Refuses to click a machine at work, for a player's request. */
+        private boolean leavesRunningMachines;
+        private int openTicks, syncTicks;
+        private String failure;
+
+        private SettingJob(BlockPos machine, GregTechMachines.Setting setting, boolean value) {
+            this.machine = machine;
+            this.setting = setting;
+            this.value = value;
+        }
+
+        private SettingState fail(String why) {
+            failure = why;
+            return SettingState.FAILED;
+        }
+    }
+
+    /** A machine setting in the ledger. */
+    private static final class SettingKey {
+
+        private final int dimension;
+        private final BlockPos at;
+        private final GregTechMachines.Setting setting;
+
+        private SettingKey(int dimension, BlockPos at, GregTechMachines.Setting setting) {
+            this.dimension = dimension;
+            this.at = at;
+            this.setting = setting;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof SettingKey)) return false;
+            SettingKey key = (SettingKey) o;
+            return dimension == key.dimension && at.equals(key.at) && setting == key.setting;
+        }
+
+        @Override
+        public int hashCode() {
+            return (31 * dimension + at.hashCode()) * 31 + setting.hashCode();
+        }
+    }
+
+    /** How a setting job stands after a tick. */
+    private enum SettingState {
+        WORKING,
+        /** The button was just clicked, so the setting may have changed from here on. */
+        CLICKED,
+        DONE,
+        /** The server kept the setting as it was. */
+        UNCHANGED,
+        FAILED
     }
 
     private static final class FluidSource {
