@@ -233,6 +233,11 @@ public class ClientBotController {
      * no more than this of it is the bot's to pour onto; one holding anything else is someone else's.
      */
     private final Map<BlockPos, FluidStack> hatchLeftovers = new HashMap<BlockPos, FluidStack>();
+    /**
+     * Fluid the bot left in single-block machines' input and output tanks, and the most of it: only that is its own to
+     * use or drain, as {@link #hatchLeftovers} is in hatches.
+     */
+    private final Map<BlockPos, FluidStack[]> machineFluidLeftovers = new HashMap<BlockPos, FluidStack[]>();
     /** Tanks and sinks near the player that fill a held container on right-click. */
     private List<FluidSource> fluidSources = Collections.emptyList();
     /** GregTech storage tanks near the player; what they hold is read from their GUI into {@link #machineTanks}. */
@@ -846,6 +851,7 @@ public class ClientBotController {
         multiblockScans = 0;
         multiblockChecks.clear();
         hatchLeftovers.clear();
+        machineFluidLeftovers.clear();
         fluidSources = Collections.emptyList();
         storageTanks = Collections.emptyList();
         cleanrooms = Collections.emptyMap();
@@ -2011,8 +2017,11 @@ public class ClientBotController {
         for (GregTechMachines.Machine machine : machines) {
             BlockPos at = new BlockPos(machine.x, machine.y, machine.z);
             TankReading tank = machineTanks.get(at);
-            if (!machine.operable || !machine.electric || tank == null || tank.fluid == null || unusable.contains(at))
-                continue;
+            if (!machine.operable || !machine.electric
+                || tank == null
+                || tank.fluid == null
+                || tank.foreignIn
+                || unusable.contains(at)) continue;
             for (String map : machine.recipeMaps) {
                 StackKey key = Fluids.inTank(map, tank.fluid);
                 Integer held = inventory.get(key);
@@ -2984,7 +2993,7 @@ public class ClientBotController {
             return true;
         }
         if (task.craftingTable == null) {
-            task.craftingTable = nearestBlock(player, "minecraft:crafting_table");
+            task.craftingTable = nearestBlock(player, "minecraft:crafting_table", Collections.<BlockPos>emptySet());
             if (task.craftingTable == null) {
                 failCraft(player, task, "No nearby crafting table is available for " + recipe.getId());
                 return false;
@@ -3017,9 +3026,12 @@ public class ClientBotController {
     private boolean runFurnaceStep(Minecraft mc, EntityClientPlayerMP player, ClientTask task, CraftPlan.Step step) {
         RecipeDefinition recipe = step.getRecipe();
         if (!(player.openContainer instanceof ContainerFurnace)) {
-            if (task.furnace == null) task.furnace = nearestFurnace(player);
-            if (task.furnace == null)
-                return failCraft(player, task, "No nearby furnace is available for " + recipe.getId());
+            if (task.furnace == null) task.furnace = nearestFurnace(player, task.busyFurnaces);
+            if (task.furnace == null) return failCraft(
+                player,
+                task,
+                "No nearby furnace is available for " + recipe.getId()
+                    + (task.busyFurnaces.isEmpty() ? "" : "; the nearby ones hold someone else's items"));
             if (player.openContainer != player.inventoryContainer) player.closeScreen();
             return openStation(mc, player, task, task.furnace, "furnace");
         }
@@ -3031,17 +3043,22 @@ public class ClientBotController {
         IngredientRequirement ingredient = recipe.getSlots()
             .get(0);
         if (task.executionStage == CraftExecutionStage.PREPARE_STATION) {
-            ItemStack busy = input.getStack();
-            if (busy != null && !matchesAny(ingredient.getAlternatives(), craftingKey(busy))) return failCraft(
-                player,
-                task,
-                "The furnace at " + task.furnace.x
-                    + ","
-                    + task.furnace.y
-                    + ","
-                    + task.furnace.z
-                    + " is busy smelting "
-                    + stackKey(busy));
+            // Whatever is already in the furnace is someone else's: smelting along with it, or collecting it, would
+            // take what the bot did not put in.
+            ItemStack busy = input.getStack() != null ? input.getStack() : output.getStack();
+            if (busy != null) {
+                updateAction(
+                    task,
+                    "smelting",
+                    "The furnace at " + task.furnace
+                        + " is in use: it holds "
+                        + stackKey(busy)
+                        + "; trying another one");
+                task.busyFurnaces.add(task.furnace);
+                task.furnace = null;
+                player.closeScreen();
+                return true;
+            }
             task.smeltsToLoad = step.getCrafts();
             task.fuelToLoad = new LinkedHashMap<StackKey, Integer>(step.getFuel());
             task.outputCountBefore = countCraftingKey(player, recipe.getOutput());
@@ -3270,24 +3287,25 @@ public class ClientBotController {
                 return true;
             }
             TankReading tanks = rememberTank(task.machine, player.openContainer);
-            if (pushing != null) {
-                // A machine that outputs automatically belongs to someone's line. The bot runs it only while nothing of
-                // the line is in it, so all it ever takes out is its own.
-                String held = firstStack(slots, layout.firstOutput, layout.outputCount) != null ? "items in its output"
-                    : tanks.fluid != null || tanks.outFluid != null ? "fluid in its tanks" : null;
-                if (held != null) {
-                    updateAction(
-                        task,
-                        "processing",
-                        "The machine at " + task.machine
-                            + " outputs automatically and holds "
-                            + held
-                            + " of its line, so the bot leaves it alone; trying another one");
-                    task.unusableMachines.add(task.machine);
-                    task.machine = null;
-                    closeMachine(mc, player);
-                    return true;
-                }
+            // Only what the bot left in a machine is its own, so anything else in its outputs or tanks means someone
+            // uses it. A machine that outputs automatically belongs to someone's line: the bot runs it only while it is
+            // empty, since even its own leftovers there would mix with the line's.
+            String held = null;
+            if (firstStack(slots, layout.firstOutput, layout.outputCount) != null) held = "items in its output";
+            else if (tanks.foreignIn || tanks.foreignOut
+                || pushing != null && (tanks.fluid != null || tanks.outFluid != null)) held = "fluid in its tanks";
+            if (held != null) {
+                updateAction(
+                    task,
+                    "processing",
+                    "The machine at " + task.machine
+                        + " holds "
+                        + held
+                        + " that the bot may not take, so it leaves the machine alone; trying another one");
+                task.unusableMachines.add(task.machine);
+                task.machine = null;
+                closeMachine(mc, player);
+                return true;
             }
             if (tankRank(tanks, true, machine, 0, false) < 0) {
                 Boolean draining = drainBlockingTank(mc, player, task, slots, layout, tanks, machine);
@@ -3296,16 +3314,6 @@ public class ClientBotController {
                 task.unusableMachines.add(task.machine);
                 task.machine = null;
                 closeMachine(mc, player);
-                return true;
-            }
-            // Earlier output would count as this craft's, and a different item there blocks the recipe: take it first.
-            Slot leftover = firstStack(slots, layout.firstOutput, layout.outputCount);
-            if (leftover != null) {
-                if (++task.collectAttempts > 3) return failCraft(
-                    player,
-                    task,
-                    "The inventory is full; cannot empty the output of the machine at " + task.machine);
-                containerSync.click(mc, player.openContainer.windowId, leftover.slotNumber, 0, 1);
                 return true;
             }
             if (pushing != null) {
@@ -3323,6 +3331,10 @@ public class ClientBotController {
                 ingredient,
                 Integer.valueOf(ingredient.getCount() * (ingredient.isConsumed() ? step.getCrafts() : 1)));
             task.outputCountBefore = heldCount(player, recipe.getOutput());
+            task.outputsBefore = new HashMap<StackKey, Integer>();
+            for (StackKey made : machine.getItemOutputs()
+                .keySet()) task.outputsBefore.put(made, Integer.valueOf(heldCount(player, made)));
+            task.machineLoaded = new HashMap<IngredientRequirement, Integer>();
             task.rejectionsBefore = containerSync.getRejections();
             task.collectAttempts = 0;
             task.machineProgress = -1L;
@@ -3399,14 +3411,7 @@ public class ClientBotController {
             if (drawing != null) return drawing.booleanValue();
         }
         int window = player.openContainer.windowId;
-        Slot output = lineRun(task)
-            ? ownOutput(
-                slots,
-                layout,
-                recipe,
-                heldCount(player, recipe.getOutput()) - task.outputCountBefore,
-                step.getCrafts() * recipe.getOutputCount())
-            : firstStack(slots, layout.firstOutput, layout.outputCount);
+        Slot output = ownOutput(player, task, slots, layout, recipe, step.getCrafts());
         if (output != null) {
             // Collect as outputs appear, so a full output slot never pauses the machine. A machine making several
             // crafts fills it again and again; only answered clicks that took nothing mean there is no room.
@@ -3443,6 +3448,9 @@ public class ClientBotController {
                 "Planned machine input is not in the inventory: " + keys.get(0));
             if (moved > 0) {
                 entry.setValue(Integer.valueOf(remaining - moved));
+                Integer loadedBefore = task.machineLoaded.get(entry.getKey());
+                task.machineLoaded
+                    .put(entry.getKey(), Integer.valueOf((loadedBefore == null ? 0 : loadedBefore.intValue()) + moved));
                 task.collectAttempts = 0;
                 movedAny = true;
             }
@@ -3451,9 +3459,9 @@ public class ClientBotController {
         int produced = heldCount(player, recipe.getOutput()) - task.outputCountBefore;
         boolean active = GregTechMachines.isActive(tile);
         if (loaded && produced >= expected && !active) {
-            // On a line's machine only what the recipe keeps, such as a mold, is the bot's to take back.
-            Slot leftover = lineRun(task) ? ownInput(slots, layout, task.machineInputs, true)
-                : firstStack(slots, layout.firstInput, layout.inputCount);
+            // What is left of the bot's ingredients, such as a mold, goes back with it. On a line's machine only what
+            // the recipe keeps does, since more of a used-up ingredient may be the line's.
+            Slot leftover = ownInput(task, slots, layout, lineRun(task));
             if (leftover != null) {
                 if (++task.collectAttempts > 3) return failCraft(
                     player,
@@ -3462,6 +3470,7 @@ public class ClientBotController {
                 containerSync.click(mc, window, leftover.slotNumber, 0, 1);
                 return true;
             }
+            leaveFluids(task, player.openContainer);
             rememberTank(task.machine, player.openContainer);
             player.closeScreen();
             return completeStationStep(task);
@@ -4783,40 +4792,99 @@ public class ClientBotController {
         Slot free = held == null ? null : cursorDestination(player, held);
         if (free != null) containerSync.click(mc, player.openContainer.windowId, free.slotNumber, 0, 0);
         if (layout == null) return;
-        boolean lineRun = lineRun(task);
+        leaveFluids(task, player.openContainer);
         for (int i = 0; i < layout.inputCount; i++) {
             Slot slot = slots.get(Integer.valueOf(layout.firstInput + i));
-            // On a line's machine, items that are none of the run's ingredients are the line's.
-            if (slot != null && slot.getStack() != null
-                && (!lineRun || ingredientOf(task.machineInputs, slot.getStack(), false) != null))
+            if (slot != null && slot.getStack() != null && ownInput(task, slot.getStack(), false))
                 containerSync.click(mc, player.openContainer.windowId, slot.slotNumber, 0, 1);
         }
     }
 
     /**
-     * The first output slot holding the recipe's output, as long as taking it leaves the run within what it can have
-     * made; the run's other outputs, and anything more, may be the line's and stay for its auto-output.
+     * Remembers the fluid the step leaves in the machine's tanks as the bot's: the tanks held nothing else when the
+     * step began. A line's machine pushes it out once its auto-output is back on, so there nothing is remembered.
      */
-    private Slot ownOutput(Map<Integer, Slot> slots, GregTechMachines.Layout layout, RecipeDefinition recipe,
-        int produced, int mostMade) {
+    private void leaveFluids(ClientTask task, Container container) {
+        if (task.machine == null) return;
+        if (lineRun(task)) {
+            machineFluidLeftovers.remove(task.machine);
+            return;
+        }
+        GregTechMachines.FluidSlot[] tanks = GregTechMachines.fluidSlots(container);
+        FluidStack[] left = new FluidStack[2];
+        for (int i = 0; i < 2; i++) {
+            FluidStack content = tanks[i] == null ? null : tanks[i].getContent();
+            left[i] = content == null ? null : content.copy();
+        }
+        if (left[0] == null && left[1] == null) machineFluidLeftovers.remove(task.machine);
+        else machineFluidLeftovers.put(task.machine, left);
+    }
+
+    /**
+     * Whether a machine tank's content is what the bot left there: the same fluid, and no more of it. Less means some
+     * was used since, which is then all the bot owns.
+     */
+    private boolean ownFluid(BlockPos machine, int tank, FluidStack content) {
+        FluidStack[] left = machine == null ? null : machineFluidLeftovers.get(machine);
+        FluidStack mine = left == null ? null : left[tank];
+        if (content == null || mine == null || !mine.isFluidEqual(content) || content.amount > mine.amount) {
+            if (mine != null) left[tank] = null;
+            return content == null;
+        }
+        mine.amount = content.amount;
+        return true;
+    }
+
+    /**
+     * The first output slot holding something the run makes, as long as taking it leaves the run within the most it can
+     * have made of that item. Anything else, or more, is not the bot's: a pipe or someone's line put it there.
+     */
+    private Slot ownOutput(EntityClientPlayerMP player, ClientTask task, Map<Integer, Slot> slots,
+        GregTechMachines.Layout layout, RecipeDefinition recipe, int crafts) {
+        Map<StackKey, Integer> made = recipe.getMachine()
+            .getItemOutputs();
         for (int i = layout.firstOutput; i < layout.firstOutput + layout.outputCount; i++) {
             Slot slot = slots.get(Integer.valueOf(i));
             ItemStack stack = slot == null ? null : slot.getStack();
-            if (stack != null && recipe.getOutput()
-                .matches(craftingKey(stack)) && produced + stack.stackSize <= mostMade) return slot;
+            if (stack == null) continue;
+            StackKey key = craftingKey(stack);
+            if (made.isEmpty()) {
+                if (recipe.getOutput()
+                    .matches(key)
+                    && heldCount(player, recipe.getOutput()) - task.outputCountBefore + stack.stackSize
+                        <= crafts * recipe.getOutputCount())
+                    return slot;
+                continue;
+            }
+            for (Map.Entry<StackKey, Integer> output : made.entrySet()) {
+                if (!output.getKey()
+                    .matches(key)) continue;
+                Integer before = task.outputsBefore == null ? null : task.outputsBefore.get(output.getKey());
+                int produced = heldCount(player, output.getKey()) - (before == null ? 0 : before.intValue());
+                if (produced + stack.stackSize <= crafts * output.getValue()
+                    .intValue()) return slot;
+            }
         }
         return null;
     }
 
-    /** The first input slot holding one of the run's ingredients, only those the recipe keeps when asked, or null. */
-    private Slot ownInput(Map<Integer, Slot> slots, GregTechMachines.Layout layout,
-        Map<IngredientRequirement, Integer> inputs, boolean keptOnly) {
+    /** The first input slot holding what the bot loaded, only what the recipe keeps when asked, or null. */
+    private Slot ownInput(ClientTask task, Map<Integer, Slot> slots, GregTechMachines.Layout layout, boolean keptOnly) {
         for (int i = layout.firstInput; i < layout.firstInput + layout.inputCount; i++) {
             Slot slot = slots.get(Integer.valueOf(i));
-            if (slot != null && slot.getStack() != null && ingredientOf(inputs, slot.getStack(), keptOnly) != null)
-                return slot;
+            if (slot != null && slot.getStack() != null && ownInput(task, slot.getStack(), keptOnly)) return slot;
         }
         return null;
+    }
+
+    /**
+     * Whether an input stack can be what the bot loaded: one of the run's ingredients, and no more of it than the bot
+     * put in. More of the same item a pipe adds during the run cannot be told apart.
+     */
+    private boolean ownInput(ClientTask task, ItemStack stack, boolean keptOnly) {
+        IngredientRequirement ingredient = ingredientOf(task.machineInputs, stack, keptOnly);
+        Integer loaded = ingredient == null || task.machineLoaded == null ? null : task.machineLoaded.get(ingredient);
+        return loaded != null && stack.stackSize <= loaded.intValue();
     }
 
     private IngredientRequirement ingredientOf(Map<IngredientRequirement, Integer> inputs, ItemStack stack,
@@ -4856,11 +4924,15 @@ public class ClientBotController {
     private TankReading rememberTank(BlockPos machine, GregTechMachines.FluidSlot[] tanks) {
         GregTechMachines.FluidSlot input = tanks[0];
         GregTechMachines.FluidSlot output = tanks[1];
+        FluidStack in = input == null ? null : input.getContent();
+        FluidStack out = output == null ? null : output.getContent();
         TankReading reading = new TankReading(
             input != null,
             output != null,
-            input == null ? null : input.getContent(),
-            output == null ? null : output.getContent());
+            in,
+            out,
+            !ownFluid(machine, 0, in),
+            !ownFluid(machine, 1, out));
         if (machine != null) machineTanks.put(machine, reading);
         return reading;
     }
@@ -5300,6 +5372,8 @@ public class ClientBotController {
      */
     private static int tankRank(TankReading tank, boolean electric, MachineRecipe recipe, int fluidNeeded,
         boolean canDrain) {
+        // Someone's fluid in a machine is theirs, and could make it run another recipe.
+        if (tank != null && (tank.foreignIn || tank.foreignOut)) return -1;
         String in = recipe.getFluidInput();
         String out = recipe.getFluidOutput();
         if (in == null && out == null) return tank != null && tank.fluid != null ? 1 : 0;
@@ -5320,9 +5394,9 @@ public class ClientBotController {
     }
 
     /**
-     * Drains another fluid that blocks the recipe out of the open machine's tank, into empty containers the rest of the
-     * plan does not need. The fluid stays with the bot. Returns null when there is nothing it can drain with or the
-     * machine will not let the fluid go.
+     * Drains another fluid the bot left that blocks the recipe out of the open machine's tank, into empty containers
+     * the rest of the plan does not need. The fluid goes back to the bot. Returns null when there is nothing it can
+     * drain with or the machine will not let the fluid go.
      */
     private Boolean drainBlockingTank(Minecraft mc, final EntityClientPlayerMP player, ClientTask task,
         Map<Integer, Slot> slots, GregTechMachines.Layout layout, TankReading tanks, MachineRecipe machine) {
@@ -5431,9 +5505,9 @@ public class ClientBotController {
     }
 
     /** Prefers an idle furnace; a lit one is usually busy with someone else's smelting. */
-    private BlockPos nearestFurnace(EntityClientPlayerMP player) {
-        BlockPos idle = nearestBlock(player, "minecraft:furnace");
-        return idle != null ? idle : nearestBlock(player, "minecraft:lit_furnace");
+    private BlockPos nearestFurnace(EntityClientPlayerMP player, Set<BlockPos> excluded) {
+        BlockPos idle = nearestBlock(player, "minecraft:furnace", excluded);
+        return idle != null ? idle : nearestBlock(player, "minecraft:lit_furnace", excluded);
     }
 
     private static boolean matchesAny(List<StackKey> keys, StackKey actual) {
@@ -5441,7 +5515,7 @@ public class ClientBotController {
         return false;
     }
 
-    private BlockPos nearestBlock(EntityClientPlayerMP player, String registryId) {
+    private BlockPos nearestBlock(EntityClientPlayerMP player, String registryId, Set<BlockPos> excluded) {
         BlockPos closest = null;
         double closestDistance = Double.MAX_VALUE;
         Map<String, List<BlockPos>> blocks = mergedBlockIndex();
@@ -5452,6 +5526,7 @@ public class ClientBotController {
                 .size(); i++) {
                 BlockPos position = entry.getValue()
                     .get(i);
+                if (excluded.contains(position)) continue;
                 double distance = distSq(player, position);
                 if (distance < closestDistance) {
                     closest = position;
@@ -6520,6 +6595,12 @@ public class ClientBotController {
         /** Rounds planned again because chance left a machine step short. */
         private int chanceRounds;
         private Map<IngredientRequirement, Integer> machineInputs;
+        /** Furnaces found holding someone else's items, which the bot leaves alone. */
+        private final Set<BlockPos> busyFurnaces = new HashSet<BlockPos>();
+        /** How much of each ingredient the bot put into the step's machine: all it may take back. */
+        private Map<IngredientRequirement, Integer> machineLoaded;
+        /** How many of each of the recipe's outputs the bot held when the step began. */
+        private Map<StackKey, Integer> outputsBefore;
         private long machineProgress;
         private int machineStallTicks;
         private boolean machineStarted;
@@ -6931,10 +7012,15 @@ public class ClientBotController {
         private final String fluid;
         private final int amount;
         private final String outFluid;
+        /** Whether a machine's input or output tank holds fluid the bot did not leave there. */
+        private final boolean foreignIn, foreignOut;
 
-        private TankReading(boolean hasTank, boolean hasOutputTank, FluidStack input, FluidStack output) {
+        private TankReading(boolean hasTank, boolean hasOutputTank, FluidStack input, FluidStack output,
+            boolean foreignIn, boolean foreignOut) {
             this.hasTank = hasTank;
             this.hasOutputTank = hasOutputTank;
+            this.foreignIn = foreignIn;
+            this.foreignOut = foreignOut;
             this.fluid = input == null ? null
                 : input.getFluid()
                     .getName();

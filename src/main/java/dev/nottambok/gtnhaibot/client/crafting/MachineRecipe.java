@@ -2,7 +2,9 @@ package dev.nottambok.gtnhaibot.client.crafting;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /** What a GregTech recipe asks of the machine that runs it. */
 public final class MachineRecipe {
@@ -40,6 +42,7 @@ public final class MachineRecipe {
     private final List<Fluid> fluidOutputs;
     private final int heat;
     private final boolean cleanroom;
+    private final Map<StackKey, Integer> itemOutputs;
 
     public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit) {
         this(recipeMap, euPerTick, durationTicks, circuit, null, 0);
@@ -71,6 +74,21 @@ public final class MachineRecipe {
      */
     public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit, List<Fluid> fluidInputs,
         List<Fluid> fluidOutputs, int heat, boolean cleanroom) {
+        this(
+            recipeMap,
+            euPerTick,
+            durationTicks,
+            circuit,
+            fluidInputs,
+            fluidOutputs,
+            heat,
+            cleanroom,
+            Collections.<StackKey, Integer>emptyMap());
+    }
+
+    /** @param itemOutputs every item one craft can make, with the most of each it makes */
+    public MachineRecipe(String recipeMap, int euPerTick, int durationTicks, int circuit, List<Fluid> fluidInputs,
+        List<Fluid> fluidOutputs, int heat, boolean cleanroom, Map<StackKey, Integer> itemOutputs) {
         if (recipeMap == null || recipeMap.length() == 0) throw new IllegalArgumentException("recipe map required");
         this.recipeMap = recipeMap;
         this.euPerTick = euPerTick;
@@ -80,6 +98,15 @@ public final class MachineRecipe {
         this.fluidOutputs = Collections.unmodifiableList(new ArrayList<Fluid>(fluidOutputs));
         this.heat = Math.max(0, heat);
         this.cleanroom = cleanroom;
+        this.itemOutputs = Collections.unmodifiableMap(new LinkedHashMap<StackKey, Integer>(itemOutputs));
+    }
+
+    /**
+     * Every item one craft can make, chanced ones included, with the most of each one craft makes; empty when not
+     * known. The machine's output slots hold these and nothing else of the craft's.
+     */
+    public Map<StackKey, Integer> getItemOutputs() {
+        return itemOutputs;
     }
 
     /** The recipe map's unlocalized name, such as gt.recipe.assembler. */

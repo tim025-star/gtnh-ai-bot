@@ -461,6 +461,13 @@ public final class LiveRecipeIndex {
             && (special == 0 || heat > 0 || cleanroom)
             && !needsMoreThanAMachine(recipe);
         int[] chances = intArrayField(recipe, "mChances");
+        Map<StackKey, Integer> itemsMade = new LinkedHashMap<StackKey, Integer>();
+        for (int i = 0; i < outputs.length; i++) {
+            if (!isUsableOutput(outputs[i]) || chances.length > i && chances[i] <= 0) continue;
+            StackKey key = stackKey(outputs[i]);
+            Integer most = itemsMade.get(key);
+            itemsMade.put(key, Integer.valueOf((most == null ? 0 : most.intValue()) + outputs[i].stackSize));
+        }
         MachineRecipe machine = new MachineRecipe(
             currentGregTechMap,
             intField(recipe, "mEUt"),
@@ -469,7 +476,8 @@ public final class LiveRecipeIndex {
             runnable ? fluidsIn : Collections.<MachineRecipe.Fluid>emptyList(),
             runnable ? fluidsOut : Collections.<MachineRecipe.Fluid>emptyList(),
             runnable ? heat : 0,
-            cleanroom);
+            cleanroom,
+            itemsMade);
         if (!machine.getFluidInputs()
             .isEmpty()
             && !machine.getFluidOutputs()
