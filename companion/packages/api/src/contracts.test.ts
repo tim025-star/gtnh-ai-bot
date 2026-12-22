@@ -79,6 +79,7 @@ describe("public contracts", () => {
 			euPerTick: 1,
 			perMinute: 1,
 			voltage: "LV" as const,
+			planId: "",
 			command: "",
 			question: "",
 			summary: "",
@@ -131,6 +132,40 @@ describe("public contracts", () => {
 		expect(() =>
 			parseAgentDecision({ ...base, actionType: "designLine", perMinute: 0 }),
 		).toThrow();
+		const planBuild = {
+			item: "gregtech:gt.metaitem.01@17305",
+			perMinute: 10,
+			voltage: "LV",
+		};
+		expect(
+			parseAgentDecision({ ...base, actionType: "planBuild", ...planBuild }),
+		).toMatchObject({ action: { type: "planBuild", ...planBuild } });
+		expect(
+			parseAgentDecision({ ...base, actionType: "buildLine", planId: "p-1" }),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: { type: "buildLine", planId: "p-1" },
+		});
+		for (const planId of ["", "p 1; stop"])
+			expect(() =>
+				parseAgentDecision({ ...base, actionType: "buildLine", planId }),
+			).toThrow();
+		expect(
+			parseAgentDecision({
+				...base,
+				actionType: "command",
+				command: "/time set day",
+			}),
+		).toMatchObject({ action: { type: "command", command: "/time set day" } });
+		for (const command of [
+			"/gtnhbot approve p-1 1234",
+			"/GTNHBot stop",
+			'/tellraw @p {"clickEvent":{"value":"/gtnhbot approve p-1"}}',
+		])
+			expect(() =>
+				parseAgentDecision({ ...base, actionType: "command", command }),
+			).toThrow("/gtnhbot");
 		expect(() => parseAgentDecision({ ...base, actionType: "none" })).toThrow(
 			"did not include an action type",
 		);

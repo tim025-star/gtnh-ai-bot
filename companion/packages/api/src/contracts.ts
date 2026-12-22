@@ -21,7 +21,11 @@ const serverCommand = z
 	.string()
 	.trim()
 	.max(100)
-	.regex(/^\/[^\r\n]+$/, "Must be a single slash command");
+	.regex(/^\/[^\r\n]+$/, "Must be a single slash command")
+	// The mod's own commands are the player's; the mod refuses these too.
+	.refine((command) => !/gtnhbot/i.test(command), {
+		message: "The bot may not use /gtnhbot commands",
+	});
 // The machine settings the bot may change; the mod keeps the same list.
 const machineSetting = z.enum(["itemAutoOutput", "fluidAutoOutput", "power"]);
 
@@ -87,6 +91,16 @@ export const botActionSchema = z.discriminatedUnion("type", [
 		item: z.string().trim().min(1).max(160),
 		perMinute,
 		voltage: voltageTier,
+	}),
+	z.object({
+		type: z.literal("planBuild"),
+		item: z.string().trim().min(1).max(160),
+		perMinute,
+		voltage: voltageTier,
+	}),
+	z.object({
+		type: z.literal("buildLine"),
+		planId: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/),
 	}),
 	z.object({
 		type: z.literal("eat"),
@@ -158,6 +172,8 @@ const agentDecisionWireSchema = z.object({
 		"diagnose",
 		"powerPlan",
 		"designLine",
+		"planBuild",
+		"buildLine",
 		"eat",
 		"command",
 		"none",
@@ -175,6 +191,7 @@ const agentDecisionWireSchema = z.object({
 	euPerTick,
 	perMinute,
 	voltage: voltageTier,
+	planId: z.string().max(40),
 	command: z.string().max(100),
 	question: z.string().max(500),
 	summary: z.string().max(1000),
@@ -259,12 +276,16 @@ export function parseAgentDecision(value: unknown): AgentDecision {
 					};
 					break;
 				case "designLine":
+				case "planBuild":
 					action = {
 						type: wire.actionType,
 						item: wire.item,
 						perMinute: wire.perMinute,
 						voltage: wire.voltage,
 					};
+					break;
+				case "buildLine":
+					action = { type: wire.actionType, planId: wire.planId };
 					break;
 				case "eat":
 					action = { type: wire.actionType, item: wire.item };

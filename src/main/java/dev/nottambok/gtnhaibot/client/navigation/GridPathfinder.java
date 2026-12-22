@@ -169,6 +169,13 @@ public final class GridPathfinder {
          * the cell a placed block will fill; it may be null.
          */
         public static Goal interact(Pos target, Pos forbidden) {
+            return interactOutside(
+                target,
+                forbidden == null ? Collections.<Pos>emptySet() : Collections.singleton(forbidden));
+        }
+
+        /** As {@link #interact}, for several cells the player must not occupy. */
+        public static Goal interactOutside(Pos target, Set<Pos> forbidden) {
             return new InteractionGoal(target, forbidden);
         }
     }
@@ -528,9 +535,9 @@ public final class GridPathfinder {
     private static final class InteractionGoal extends Goal {
 
         private final Pos target;
-        private final Pos forbidden;
+        private final Set<Pos> forbidden;
 
-        private InteractionGoal(Pos target, Pos forbidden) {
+        private InteractionGoal(Pos target, Set<Pos> forbidden) {
             this.target = target;
             this.forbidden = forbidden;
         }
@@ -542,9 +549,7 @@ public final class GridPathfinder {
 
         @Override
         boolean isSatisfiedBy(Pos stand) {
-            if (forbidden != null && stand.x == forbidden.x
-                && stand.z == forbidden.z
-                && (stand.y == forbidden.y || stand.y + 1 == forbidden.y)) return false;
+            if (forbidden.contains(stand) || forbidden.contains(new Pos(stand.x, stand.y + 1, stand.z))) return false;
             return eyeDistanceSq(stand, target) <= REACH_SQ;
         }
 

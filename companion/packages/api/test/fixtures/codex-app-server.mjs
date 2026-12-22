@@ -22,6 +22,7 @@ const wire = {
 	euPerTick: 1,
 	perMinute: 1,
 	voltage: "LV",
+	planId: "",
 	command: "",
 	question: "",
 	summary: "Done",

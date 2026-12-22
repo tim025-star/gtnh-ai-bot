@@ -258,7 +258,7 @@ public final class MachineCatalog {
      * getStackForm(1): the gt.blockmachines block item with the machine id as its damage. The prototype has a base tile
      * entity that holds its id from registration, so this needs no world.
      */
-    private static StackKey item(Object meta) throws Exception {
+    public static StackKey item(Object meta) throws Exception {
         ItemStack stack = (ItemStack) meta.getClass()
             .getMethod("getStackForm", long.class)
             .invoke(meta, Long.valueOf(1L));

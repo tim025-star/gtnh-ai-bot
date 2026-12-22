@@ -297,6 +297,24 @@ public final class PowerSurvey {
             type + " " + x + "," + y + "," + z + (source == null ? "" : " linked to " + source));
     }
 
+    /**
+     * Where the base's supply of the fluid is, as x, y, z: a tank filled continuously, else another tank, pump or
+     * drill, or a boiler for steam; null when none is seen.
+     */
+    public int[] locate(String fluid) {
+        RawTank found = null;
+        for (RawTank tank : tanks) {
+            if (!tank.fluid.equals(fluid)) continue;
+            if (fedBy.containsKey(key(tank.x, tank.y, tank.z))) return new int[] { tank.x, tank.y, tank.z };
+            if (found == null) found = tank;
+        }
+        if (found != null) return new int[] { found.x, found.y, found.z };
+        for (GregTechPower.Part part : parts)
+            if (fluid.equals(part.fluid) || GeneratorType.STEAM.equals(fluid) && part.kind == GregTechPower.Kind.BOILER)
+                return new int[] { part.x, part.y, part.z };
+        return null;
+    }
+
     /** The generators the planner knows, with their tier; a Large Combustion Engine runs at EV. */
     public List<PowerPlanner.Generator> generators() {
         List<PowerPlanner.Generator> generators = new ArrayList<PowerPlanner.Generator>();

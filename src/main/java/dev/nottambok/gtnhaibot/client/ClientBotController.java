@@ -11,6 +11,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
@@ -84,6 +85,14 @@ import cpw.mods.fml.common.gameevent.InputEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import dev.nottambok.gtnhaibot.client.StorageMemory.ChestKey;
 import dev.nottambok.gtnhaibot.client.actions.TrackedAction;
+import dev.nottambok.gtnhaibot.client.build.BuildExecutor;
+import dev.nottambok.gtnhaibot.client.build.BuildPlan;
+import dev.nottambok.gtnhaibot.client.build.BuildPlanner;
+import dev.nottambok.gtnhaibot.client.build.BuildPlans;
+import dev.nottambok.gtnhaibot.client.build.PartCatalog;
+import dev.nottambok.gtnhaibot.client.build.Parts;
+import dev.nottambok.gtnhaibot.client.build.SiteFinder;
+import dev.nottambok.gtnhaibot.client.build.WorldBlockGrid;
 import dev.nottambok.gtnhaibot.client.crafting.CraftPlan;
 import dev.nottambok.gtnhaibot.client.crafting.CraftPlanner;
 import dev.nottambok.gtnhaibot.client.crafting.FluidContainer;
@@ -100,10 +109,10 @@ import dev.nottambok.gtnhaibot.client.crafting.StackKey;
 import dev.nottambok.gtnhaibot.client.line.LineDesign;
 import dev.nottambok.gtnhaibot.client.line.LinePlanner;
 import dev.nottambok.gtnhaibot.client.line.MachineCatalog;
-import dev.nottambok.gtnhaibot.client.line.MachineKind;
 import dev.nottambok.gtnhaibot.client.machines.GregTechMachines;
 import dev.nottambok.gtnhaibot.client.machines.GregTechMultiblocks;
 import dev.nottambok.gtnhaibot.client.machines.SettingSwitch;
+import dev.nottambok.gtnhaibot.client.navigation.GridPathfinder;
 import dev.nottambok.gtnhaibot.client.navigation.GridPathfinder.Goal;
 import dev.nottambok.gtnhaibot.client.navigation.GridPathfinder.Pos;
 import dev.nottambok.gtnhaibot.client.navigation.PlayerNavigator;
@@ -148,6 +157,8 @@ public class ClientBotController {
     private static final int MULTIBLOCK_IDLE_TICKS = 120;
     private static final int RECIPE_INDEX_CHECK_TICKS = 200;
     private static final int MAX_SNAPSHOT_MACHINES = 30;
+    /** Cells looked at to tell whether the bot can walk to a place for a line. */
+    private static final int MAX_SITE_PATH_NODES = 12000;
     private static final int PLAN_MAX_NODES = 400000;
     private static final int PLAN_MAX_DEPTH = 24;
     private static final long PLAN_MAX_MILLIS = 4000L;
@@ -285,6 +296,10 @@ public class ClientBotController {
     private boolean respawnRequested;
     /** Whether the last client tick ran in a world. */
     private boolean inWorld;
+    /** Lines laid out by planBuild, which buildLine names by id; kept as long as {@link #settingsLedger}. */
+    private final BuildPlans buildPlans = new BuildPlans();
+    /** Plans laid out since the game started, to give each an id of its own. */
+    private int buildPlanCount;
     /** Whether the machine catalog has been read ahead of the first designLine. */
     private boolean machineCatalogRead;
     private int autoEatCooldown;
@@ -559,7 +574,7 @@ public class ClientBotController {
             if (activeAction != null) root.add("activeAction", activeAction.toJson());
         }
         if (lastInterruption != null) root.add("lastInterruption", lastInterruption);
-        String left = settingsLeftBehind();
+        String left = worldLeftBehind();
         if (left != null) root.addProperty("leftBehind", left);
         if (!connected) return root.toString();
         root.addProperty("player", mc.thePlayer.getCommandSenderName());
@@ -726,38 +741,178 @@ public class ClientBotController {
      */
     public synchronized String designLine(String item, int perMinute, String voltage) {
         Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.thePlayer == null || mc.theWorld == null) return "LINE code=NO_WORLD";
-        int tier = PowerTiers.parse(voltage);
-        if (tier < 0) return "LINE unknown voltage " + voltage + "; use a tier name such as LV or MV";
-        if (perMinute <= 0) return "LINE perMinute must be positive";
-        if (!recipeIndex.isReady()) return "LINE the recipe index is " + recipeIndex.getState()
-            .name()
-            .toLowerCase(Locale.ROOT) + " (" + recipeIndex.size() + " recipes so far); try again when it is ready";
-        List<MachineKind> kinds = MachineCatalog.all();
-        if (kinds.isEmpty()) return "LINE the machine catalog is empty: GregTech's machines could not be read, so no"
-            + " line can be designed";
+        String problem = lineProblem(mc, perMinute, voltage);
+        if (problem != null) return "LINE " + problem;
         List<PowerPlanner.Supply> supplies = powerSupplies(mc.thePlayer);
-        LineDesign design = new LinePlanner(
-            recipeIndex.getCatalog(),
-            kinds,
-            new LinePlanner.Base(
-                resourceLedger(mc.thePlayer, Collections.<BlockPos>emptySet()),
-                supplies,
-                lineMachines())).design(StackKey.parse(item), perMinute, tier);
+        LineDesign design = design(mc.thePlayer, item, perMinute, voltage, supplies, lineMachines());
         // The power options get what the design leaves of the 3800 characters, and at least 900.
         String text = design.describe(2900, ITEM_NAMES);
         int powerTier = design.dominantTier();
         if (powerTier < 0) return text;
         // One supply at the tier drawing the most, with transformers for the other tiers, carries the whole peak.
-        long peak = design.peak();
-        List<PowerPlanner.Generator> generators = powerSurvey.generators();
         return text + " | "
             + PowerPlanner.describe(
-                peak,
+                design.peak(),
                 powerTier,
-                PowerPlanner.plan(peak, powerTier, supplies, machineMaps(), generators, recipeIndex.getPowerCatalog()),
-                generators,
+                powerOptions(design, supplies),
+                powerSurvey.generators(),
                 3800 - text.length() - 3);
+    }
+
+    /** Why no line can be designed now, or null. */
+    private String lineProblem(Minecraft mc, int perMinute, String voltage) {
+        if (mc == null || mc.thePlayer == null || mc.theWorld == null) return "code=NO_WORLD";
+        if (PowerTiers.parse(voltage) < 0) return "unknown voltage " + voltage + "; use a tier name such as LV or MV";
+        if (perMinute <= 0) return "perMinute must be positive";
+        if (!recipeIndex.isReady()) return "the recipe index is " + recipeIndex.getState()
+            .name()
+            .toLowerCase(Locale.ROOT) + " (" + recipeIndex.size() + " recipes so far); try again when it is ready";
+        if (MachineCatalog.all()
+            .isEmpty())
+            return "the machine catalog is empty: GregTech's machines could not be read, so no line can be designed";
+        return null;
+    }
+
+    private LineDesign design(EntityClientPlayerMP player, String item, int perMinute, String voltage,
+        List<PowerPlanner.Supply> supplies, List<LinePlanner.Machine> existing) {
+        return new LinePlanner(
+            recipeIndex.getCatalog(),
+            MachineCatalog.all(),
+            new LinePlanner.Base(resourceLedger(player, Collections.<BlockPos>emptySet()), supplies, existing))
+                .design(StackKey.parse(item), perMinute, PowerTiers.parse(voltage));
+    }
+
+    /** Ways to power everything the design runs at once, best first, at the tier drawing the most. */
+    private List<PowerPlanner.Option> powerOptions(LineDesign design, List<PowerPlanner.Supply> supplies) {
+        return PowerPlanner.plan(
+            design.peak(),
+            design.dominantTier(),
+            supplies,
+            machineMaps(),
+            powerSurvey.generators(),
+            recipeIndex.getPowerCatalog());
+    }
+
+    /**
+     * Designs a line of new machines, finds a clear place for it near the bot, and lays it out there with its power.
+     * The plan is kept for buildLine under its id; nothing is built.
+     */
+    public synchronized String planBuild(String item, int perMinute, String voltage) {
+        Minecraft mc = Minecraft.getMinecraft();
+        String problem = lineProblem(mc, perMinute, voltage);
+        if (problem != null) return "BUILD " + problem;
+        final EntityClientPlayerMP player = mc.thePlayer;
+        List<PowerPlanner.Supply> supplies = powerSupplies(player);
+        // The base's idle machines stand elsewhere, so the line is planned without them.
+        LineDesign design = design(
+            player,
+            item,
+            perMinute,
+            voltage,
+            supplies,
+            Collections.<LinePlanner.Machine>emptyList());
+        final ResourceLedger stock = resourceLedger(player, Collections.<BlockPos>emptySet());
+        Parts parts = PartCatalog.parts(new Parts.Stock() {
+
+            @Override
+            public int count(StackKey key) {
+                return stock.count(key);
+            }
+
+            @Override
+            public boolean craftable(StackKey key) {
+                return !recipeIndex.getCatalog()
+                    .find(key)
+                    .isEmpty();
+            }
+        });
+        if (parts == null) return "BUILD GregTech's pipes, cables and generators could not be read";
+        BuildPlanner.Layout layout;
+        try {
+            layout = BuildPlanner.layout(
+                design,
+                design.dominantTier() < 0 ? Collections.<PowerPlanner.Option>emptyList()
+                    : powerOptions(design, supplies),
+                parts,
+                ITEM_NAMES);
+        } catch (BuildPlanner.Refusal refusal) {
+            return "BUILD cannot be planned: " + refusal.getMessage();
+        }
+        final Pos start = PlayerNavigator.standPosition(mc.theWorld, player);
+        if (start == null) return "BUILD the bot is not standing on the ground, so it cannot look for a place";
+        final GridPathfinder.Terrain terrain = PlayerNavigator.terrain(mc.theWorld);
+        WorldBlockGrid grid = new WorldBlockGrid(mc.theWorld);
+        SiteFinder.Site site = SiteFinder.find(
+            grid,
+            layout.width,
+            layout.depth,
+            BuildPlanner.HEIGHT,
+            start,
+            buildNeighbours(player, layout.fuel),
+            new SiteFinder.Walk() {
+
+                @Override
+                public boolean reaches(Pos stand) {
+                    GridPathfinder.Status status = GridPathfinder
+                        .find(terrain, start, Goal.standAt(stand), MAX_SITE_PATH_NODES).status;
+                    return status == GridPathfinder.Status.FOUND || status == GridPathfinder.Status.ARRIVED;
+                }
+            });
+        if (site == null) return "BUILD found no clear place near the bot that it can walk to: the line needs "
+            + layout.width
+            + "x"
+            + layout.depth
+            + " blocks of flat floor with "
+            + BuildPlanner.HEIGHT
+            + " blocks of air above it"
+            + (grid.hasWeather() ? ", all of it under a roof or underground, since GregTech machines explode in rain"
+                : "")
+            + "; go to such a place, or ask the player to make one";
+        BuildPlan plan = BuildPlanner.plan(
+            // The time keeps ids from repeating after a restart, so an approval of an old plan never names a new one.
+            "plan-" + Long.toString(System.currentTimeMillis(), 36) + "-" + ++buildPlanCount,
+            design,
+            layout,
+            site,
+            mc.theWorld.provider.dimensionId,
+            parts,
+            ITEM_NAMES);
+        buildPlans.put(plan);
+        return plan.brief(3700);
+    }
+
+    /**
+     * The player's own approval of a plan, from the in-game command only: without a code it shows the whole plan and
+     * the code that confirms it, which the companion is never sent. Returns the lines to show.
+     */
+    synchronized List<String> approvePlan(String id, String code) {
+        BuildPlan plan = buildPlans.get(id);
+        if (plan == null) return Collections.singletonList(buildPlans.refusal(id));
+        if (code != null) return Collections.singletonList(
+            buildPlans.approve(id, code) ? "Plan " + id + " is approved; the bot may build it now"
+                : "That is not the plan's current code; type /gtnhbot approve " + id
+                    + " to see the plan and a new one");
+        List<String> lines = new ArrayList<String>(Arrays.asList(plan.lines()));
+        lines.add("To let the bot build this, type /gtnhbot approve " + id + " " + buildPlans.review(id));
+        return lines;
+    }
+
+    /** Where a line should be close to: the middle of the known chests around the bot, and the base's fuel. */
+    private List<Pos> buildNeighbours(EntityClientPlayerMP player, String fuel) {
+        List<Pos> near = new ArrayList<Pos>();
+        long x = 0L, y = 0L, z = 0L;
+        int chests = 0;
+        for (StorageMemory.Chest chest : usableChests(player)) {
+            if (distSq(player, new BlockPos(chest.key.x, chest.key.y, chest.key.z)) > 64.0D * 64.0D) continue;
+            x += chest.key.x;
+            y += chest.key.y;
+            z += chest.key.z;
+            chests++;
+        }
+        if (chests > 0) near.add(new Pos((int) (x / chests), (int) (y / chests), (int) (z / chests)));
+        int[] source = powerSurvey.locate(fuel);
+        if (source != null) near.add(new Pos(source[0], source[1], source[2]));
+        return near;
     }
 
     /** The base's electric machines as a line design sees them: free when idle and not part of another line. */
@@ -1789,7 +1944,8 @@ public class ClientBotController {
                 keep = failCraft(mc.thePlayer, task, why);
             else {
                 keep = false;
-                if (task.kind == TaskKind.RESTORE) failTask(mc.thePlayer, task, withLeftBehind(why));
+                if (task.kind == TaskKind.RESTORE || task.kind == TaskKind.BUILD)
+                    failTask(mc.thePlayer, task, withLeftBehind(why));
                 else if (tracked != null) tracked.fail(why);
             }
         }
@@ -1891,6 +2047,7 @@ public class ClientBotController {
         if (task.kind == TaskKind.EAT) return runEat(mc, player, task);
         if (task.kind == TaskKind.CONFIGURE) return runConfigure(mc, player, task);
         if (task.kind == TaskKind.RESTORE) return runRestore(mc, player, task);
+        if (task.kind == TaskKind.BUILD) return runBuild(mc, player, task);
         if (task.kind == TaskKind.COMMAND) {
             if (task.chatMark < 0) {
                 task.chatMark = chatLog.mark();
@@ -2814,7 +2971,7 @@ public class ClientBotController {
                 if (left == null) left = leftBehind(queued.multiblock);
             }
             if (acting != null) interruption.addProperty("actionId", acting.actionId);
-            left = left == null ? settingsLeftBehind() : withLeftBehind(left);
+            left = left == null ? worldLeftBehind() : withLeftBehind(left);
             if (left != null) interruption.addProperty("leftBehind", left);
         }
         return interruption;
@@ -2861,7 +3018,9 @@ public class ClientBotController {
         if (task.kind == TaskKind.GOTO || task.kind == TaskKind.FOLLOW
             || task.kind == TaskKind.USE
             || task.kind == TaskKind.PLACE) return true;
-        if (task.kind != TaskKind.CRAFT || task.pendingRetrieval != null) return false;
+        if (task.kind == TaskKind.BUILD && task.craftPhase != CraftPhase.RETRIEVING)
+            return task.build == null || task.build.canPause();
+        if (task.kind != TaskKind.CRAFT && task.kind != TaskKind.BUILD || task.pendingRetrieval != null) return false;
         if (task.craftPhase == CraftPhase.NEW || task.craftPhase == CraftPhase.PLANNING) return true;
         // Walking to a chest, not while waiting for one to open.
         return (task.craftPhase == CraftPhase.SCANNING_STORAGE || task.craftPhase == CraftPhase.RETRIEVING)
@@ -4557,13 +4716,21 @@ public class ClientBotController {
     }
 
     /**
-     * What the bot left changed in the world, for a task stopped part way: its multiblock's state, and every machine
-     * setting the bot changed and has not seen put back. Null when nothing is.
+     * What the bot left changed in the world, for a task stopped part way: its multiblock's state, every machine
+     * setting
+     * the bot changed and has not seen put back, and every build it has not finished. Null when nothing is.
      */
     private String leftBehind(ClientTask task) {
         String multiblock = leftBehind(task.multiblock);
+        String changed = worldLeftBehind();
+        return multiblock == null ? changed : changed == null ? multiblock : multiblock + "; " + changed;
+    }
+
+    /** The settings not put back and the builds not finished, or null when there are none. */
+    private String worldLeftBehind() {
         String settings = settingsLeftBehind();
-        return multiblock == null ? settings : settings == null ? multiblock : multiblock + "; " + settings;
+        String builds = buildPlans.unfinished();
+        return settings == null ? builds : builds == null ? settings : settings + "; " + builds;
     }
 
     /** The ledger as "the item auto-output of the machine at x,y,z may still be off", or null when it is empty. */
@@ -4582,7 +4749,7 @@ public class ClientBotController {
     }
 
     private String withLeftBehind(String message) {
-        String left = settingsLeftBehind();
+        String left = worldLeftBehind();
         return left == null ? message : message + "; " + left;
     }
 
@@ -4681,6 +4848,111 @@ public class ClientBotController {
         if (action != null) action
             .complete("The " + job.setting.label + " of the machine at " + job.machine + " is " + onOff(job.value));
         return false;
+    }
+
+    /** Runs a buildLine action: takes the plan's materials out of storage as a craft does, then builds it. */
+    private boolean runBuild(Minecraft mc, EntityClientPlayerMP player, ClientTask task) {
+        if (task.craftPhase == CraftPhase.RETRIEVING) return retrieveCraftResources(mc, player, task);
+        if (task.phaseWaitTicks > 0) {
+            task.phaseWaitTicks--;
+            return true;
+        }
+        if (task.build == null) {
+            String refusal = buildPlans.refusal(task.itemQuery);
+            if (refusal != null) return failTask(player, task, withLeftBehind(refusal));
+            task.build = new BuildExecutor(
+                buildPlans.get(task.itemQuery),
+                buildPlans.placed(task.itemQuery),
+                new BuildHost(player, task),
+                containerSync);
+        }
+        BuildExecutor.Outcome outcome = task.build.tick(mc, player);
+        if (outcome == BuildExecutor.Outcome.WORKING) return true;
+        if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
+        if (outcome == BuildExecutor.Outcome.FAILED)
+            return failTask(player, task, withLeftBehind(task.build.getMessage()));
+        TrackedAction action = trackedAction(task);
+        if (action != null) action.complete(task.build.getMessage());
+        return false;
+    }
+
+    /** What a build uses of the controller: walking, storage, machine settings and reports. */
+    private final class BuildHost implements BuildExecutor.Host {
+
+        private final EntityClientPlayerMP player;
+        private final ClientTask task;
+
+        private BuildHost(EntityClientPlayerMP player, ClientTask task) {
+            this.player = player;
+            this.task = task;
+        }
+
+        @Override
+        public PlayerNavigator.Step walk(Goal goal, String key) {
+            return navigator.tick(player.worldObj, player, goal, key);
+        }
+
+        @Override
+        public String walkFailure() {
+            return navigator.getFailure();
+        }
+
+        @Override
+        public StackKey keyOf(ItemStack stack) {
+            return craftingKey(stack);
+        }
+
+        @Override
+        public int stored(StackKey key) {
+            boolean hazardProof = Hazards.protectedFromCarrying(player);
+            int count = 0;
+            for (StorageMemory.Chest chest : usableChests(player))
+                for (Map.Entry<StackKey, Integer> item : chest.items.entrySet())
+                    if (key.matches(item.getKey()) && (hazardProof || !Hazards.harmsCarrier(item.getKey())))
+                        count += item.getValue();
+            return count;
+        }
+
+        @Override
+        public void fetch(Map<StackKey, Integer> items) {
+            task.requiredChestItems.clear();
+            task.requiredChestItems.putAll(items);
+            task.activeChest = null;
+            task.craftPhase = CraftPhase.RETRIEVING;
+        }
+
+        @Override
+        public String set(Pos machine, GregTechMachines.Setting setting, boolean value) {
+            if (task.settingJob == null) {
+                task.settingJob = new SettingJob(new BlockPos(machine.x, machine.y, machine.z), setting, value);
+                task.settingJob.leavesRunningMachines = true;
+            }
+            Minecraft mc = Minecraft.getMinecraft();
+            SettingJob job = task.settingJob;
+            SettingState state = runSettingJob(mc, player, job);
+            if (state == SettingState.WORKING || state == SettingState.CLICKED) return null;
+            task.settingJob = null;
+            if (player.openContainer != player.inventoryContainer) closeMachine(mc, player);
+            if (state != SettingState.DONE) return job.failure;
+            // The plan asks for this value, so the bot does not owe the machine its old one.
+            settingsLedger.remove(new SettingKey(mc.theWorld.provider.dimensionId, job.machine, job.setting));
+            return "";
+        }
+
+        @Override
+        public void blockChanged(Pos at) {
+            applySingleBlockUpdate(player.worldObj, at.x, at.y, at.z);
+        }
+
+        @Override
+        public void progress(String phase, String message) {
+            updateAction(task, phase, message);
+        }
+
+        @Override
+        public void unfinished(String planId, String what) {
+            buildPlans.setUnfinished(planId, what);
+        }
     }
 
     /**
@@ -6138,6 +6410,7 @@ public class ClientBotController {
             // Leaving and rejoining the same server keeps the ledger: those machines still need their settings.
             if (!server.equals(settingsServer)) {
                 settingsLedger.clear();
+                buildPlans.clear();
                 settingsServer = server;
             }
             chestScanCooldown = 0;
@@ -6519,6 +6792,9 @@ public class ClientBotController {
                         setting,
                         "true".equals(args[5])));
             }
+            if ("buildline".equals(sub) && args.length == 2) {
+                return ParsedCommand.ok(ClientTask.buildLine(args[1]));
+            }
             if ("craft".equals(sub) && args.length >= 2) {
                 int count = 1;
                 int end = args.length - 1;
@@ -6625,7 +6901,9 @@ public class ClientBotController {
         EAT,
         CONFIGURE,
         /** Puts back machine settings a stopped craft changed. */
-        RESTORE
+        RESTORE,
+        /** Builds a stored plan. */
+        BUILD
     }
 
     private enum CraftPhase {
@@ -6735,6 +7013,8 @@ public class ClientBotController {
         /** What a configure action sets. */
         private GregTechMachines.Setting setting;
         private boolean settingValue;
+        /** What runs a build, once it has started. */
+        private BuildExecutor build;
         /** The multiblock running the current GregTech step, or null. */
         private MultiblockRun multiblock;
         /** Why multiblocks cannot run this craft's recipes, by controller, as found while running them. */
@@ -6811,6 +7091,10 @@ public class ClientBotController {
             return task;
         }
 
+        private static ClientTask buildLine(String planId) {
+            return new ClientTask(TaskKind.BUILD, 0, 0, 0, 1, null, planId, 0);
+        }
+
         private static ClientTask restore(BlockPos at) {
             ClientTask task = new ClientTask(TaskKind.RESTORE, at.x, at.y, at.z, 1, null, null, 0);
             task.configuredMachine = at;
@@ -6819,6 +7103,7 @@ public class ClientBotController {
 
         private String describe() {
             if (kind == TaskKind.CRAFT) return "CRAFT(" + itemQuery + "," + targetCount + ")";
+            if (kind == TaskKind.BUILD) return "BUILD(" + itemQuery + ")";
             if (kind == TaskKind.FOLLOW) return "FOLLOW(" + targetPlayer + ")";
             return kind.name() + "(" + x + "," + y + "," + z + ")";
         }

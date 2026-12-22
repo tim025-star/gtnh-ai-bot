@@ -70,6 +70,24 @@ class BotControlServerTest {
     }
 
     @Test
+    void neverSendsTheModsOwnCommands() {
+        PairingManager pairing = new PairingManager("01234567890123456789012345678901");
+        ClientBotController controller = new ClientBotController(true);
+        BotControlServer server = new BotControlServer(controller, pairing);
+        JsonObject action = new JsonObject();
+        action.addProperty("type", "command");
+        for (String command : new String[] { "/gtnhbot approve p1 1234", "/GTNHBot approve p1", "/ gtnhbot stop",
+            "/tellraw @p {\"clickEvent\":{\"value\":\"/gtnhbot approve p1\"}}" }) {
+            action.addProperty("command", command);
+            assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action), command);
+        }
+        assertEquals("[]", controller.listTasks());
+        action.addProperty("command", "/time set day");
+        server.executeAction("12345678-abcd", action);
+        assertEquals("[COMMAND(0,0,0)]", controller.listTasks());
+    }
+
+    @Test
     void aDecisionCannotOverrideAnInGameCommandIssuedAfterItsSnapshot() {
         ClientBotController controller = new ClientBotController() {
 

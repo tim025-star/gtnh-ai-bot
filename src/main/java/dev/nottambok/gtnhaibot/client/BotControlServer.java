@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.Locale;
 import java.util.concurrent.Callable;
 
 import com.google.gson.JsonElement;
@@ -234,6 +235,18 @@ public class BotControlServer {
                     limitedString(action, "item", 160),
                     boundedInt(action, "perMinute", 1, 100000),
                     limitedString(action, "voltage", 8)));
+        } else if ("planBuild".equals(type)) {
+            result = controller.completeImmediateAction(
+                actionId,
+                type,
+                controller.planBuild(
+                    limitedString(action, "item", 160),
+                    boundedInt(action, "perMinute", 1, 100000),
+                    limitedString(action, "voltage", 8)));
+        } else if ("buildLine".equals(type)) {
+            String planId = string(action, "planId");
+            if (!planId.matches("[A-Za-z0-9_-]{1,40}")) throw new BadRequest(400, "planId is invalid");
+            result = controller.enqueueFromWeb(actionId, type, "buildline " + planId);
         } else if ("eat".equals(type)) {
             String item = action.has("item") ? string(action, "item").trim() : "";
             if (item.length() > 160 || item.indexOf('\n') >= 0 || item.indexOf('\r') >= 0)
@@ -246,6 +259,10 @@ public class BotControlServer {
                 || command.indexOf('\n') >= 0
                 || command.indexOf('\r') >= 0)
                 throw new BadRequest(400, "command must be one slash command of at most 100 characters");
+            // The mod's own commands are the player's, such as approving a build. Commands go straight to the server,
+            // but one such as /tellraw can put a link in chat that runs a client command when clicked.
+            if (command.toLowerCase(Locale.ROOT)
+                .contains("gtnhbot")) throw new BadRequest(400, "the bot may not use /gtnhbot commands");
             if (!controller.areServerCommandsAllowed()) throw new BadRequest(
                 403,
                 "Server commands are disabled; set allowServerCommands=true in config/gtnh-ai-bot.properties");
