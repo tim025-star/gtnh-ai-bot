@@ -47,6 +47,7 @@ class BuildRulesTest {
             Arrays.asList(placements),
             Collections.<StackKey, Integer>emptyMap(),
             Collections.<String>emptyList(),
+            Collections.<Station>emptyList(),
             "");
     }
 

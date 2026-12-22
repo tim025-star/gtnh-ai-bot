@@ -88,6 +88,7 @@ The dashboard supports natural-language goals and typed manual actions. The in-g
 /gtnhbot use <x> <y> <z> <side>
 /gtnhbot place <x> <y> <z> <side>
 /gtnhbot craft <item> [count]
+/gtnhbot tendline <plan id> [passes] [minutes between passes]
 /gtnhbot status [target]
 /gtnhbot diagnose [target]
 /gtnhbot stop

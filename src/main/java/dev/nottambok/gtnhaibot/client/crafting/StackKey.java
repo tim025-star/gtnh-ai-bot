@@ -31,6 +31,23 @@ public final class StackKey {
         return new StackKey(trimmed, WILDCARD_DAMAGE, "");
     }
 
+    /**
+     * Parses {@link #canonical()}: {@code itemId@damage}, optionally followed by {@code #nbt}. Null for anything else.
+     */
+    public static StackKey parseCanonical(String canonical) {
+        int at = canonical == null ? -1 : canonical.indexOf('@');
+        if (at < 1) return null;
+        int hash = canonical.indexOf('#', at);
+        String damage = hash < 0 ? canonical.substring(at + 1) : canonical.substring(at + 1, hash);
+        try {
+            int value = Integer.parseInt(damage);
+            if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) return null;
+            return new StackKey(canonical.substring(0, at), value, hash < 0 ? "" : canonical.substring(hash + 1));
+        } catch (RuntimeException malformed) {
+            return null;
+        }
+    }
+
     public String getItemId() {
         return itemId;
     }

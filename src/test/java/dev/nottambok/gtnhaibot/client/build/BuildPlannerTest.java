@@ -139,6 +139,32 @@ class BuildPlannerTest {
         assertEquals(192, Parts.bufferItemsPerMinute(LV, 2));
     }
 
+    /** Tending trusts these to find the buffers, tanks and chest, and to know how much each takes. */
+    @Test
+    void tellsWhereTheLineIsSupplied() throws BuildPlanner.Refusal {
+        RecipeDefinition etch = recipe(CHEMICAL, 100, MachineRecipe.NO_CIRCUIT, fluid("acid", 100), PLATE, ore(1));
+        for (SiteFinder.Site site : Arrays.asList(PLAIN, TURNED)) {
+            BuildPlan plan = plan(design(PLATE, 6, LV, etch), site);
+            Map<StackKey, StackKey> blocks = new HashMap<StackKey, StackKey>();
+            Map<StackKey, Double> rates = new HashMap<StackKey, Double>();
+            for (Station station : plan.stations)
+                for (Map.Entry<StackKey, Double> rate : station.perMinute.entrySet()) {
+                    blocks.put(rate.getKey(), at(plan, station.x, station.y, station.z).item);
+                    rates.put(rate.getKey(), rate.getValue());
+                }
+            Map<StackKey, StackKey> expected = new HashMap<StackKey, StackKey>();
+            expected.put(PLATE, CHEST);
+            expected.put(ORE, BUFFER);
+            expected.put(ACID, TANK);
+            expected.put(Fluids.bulk("diesel"), TANK);
+            assertEquals(expected, blocks);
+            assertEquals(6.0D, rates.get(PLATE), 0.01D);
+            assertEquals(6.0D, rates.get(ORE), 0.01D);
+            assertEquals(600.0D, rates.get(ACID), 1.0D);
+            assertTrue(rates.get(Fluids.bulk("diesel")) > 0.0D);
+        }
+    }
+
     @Test
     void refusesWhatItCannotBuild() {
         assertRefused("multiblock", design(INGOT, 1, LV, recipe(BLAST, 200, 0, null, INGOT, ore(1))));

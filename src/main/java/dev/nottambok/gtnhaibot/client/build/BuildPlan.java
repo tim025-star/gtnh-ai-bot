@@ -29,11 +29,14 @@ public final class BuildPlan {
     public final Map<StackKey, Integer> materials;
     /** Things the player should know, such as what the plan leaves out or what to fill by hand. */
     public final List<String> notes;
+    /** Where the line takes in what it uses and puts out what it makes. */
+    public final List<Station> stations;
     /** The plan's whole description, as the player is shown it for approval, in parts joined with {@link #PART}. */
     public final String summary;
 
     public BuildPlan(String id, int dimension, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
-        List<Placement> placements, Map<StackKey, Integer> materials, List<String> notes, String summary) {
+        List<Placement> placements, Map<StackKey, Integer> materials, List<String> notes, List<Station> stations,
+        String summary) {
         this.id = id;
         this.dimension = dimension;
         this.minX = Math.min(minX, maxX);
@@ -47,6 +50,7 @@ public final class BuildPlan {
         this.placements = Collections.unmodifiableList(new ArrayList<Placement>(placements));
         this.materials = Collections.unmodifiableMap(new LinkedHashMap<StackKey, Integer>(materials));
         this.notes = Collections.unmodifiableList(new ArrayList<String>(notes));
+        this.stations = Collections.unmodifiableList(new ArrayList<Station>(stations));
         this.summary = summary == null ? "" : summary;
     }
 

@@ -130,6 +130,13 @@ public final class Parts {
         return 1200 / ticks * 64 / Math.max(1, kinds);
     }
 
+    /** Whether the planner puts the block in for the station; the bot opens no other as one. */
+    boolean serves(Station station, StackKey block) {
+        if (station.fluid() != null) return block.equals(tank);
+        return station.role == Station.Role.OUTPUT ? block.equals(chest)
+            : station.role == Station.Role.INPUT && buffers.containsValue(block);
+    }
+
     int stored(StackKey item) {
         return stock.count(item);
     }

@@ -23,6 +23,8 @@ const wire = {
 	perMinute: 1,
 	voltage: "LV",
 	planId: "",
+	passes: 1,
+	intervalMinutes: 1,
 	command: "",
 	question: "",
 	summary: "Done",

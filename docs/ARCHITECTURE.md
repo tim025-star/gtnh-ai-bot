@@ -22,6 +22,8 @@ The client indexes loaded vanilla, Forge ore-dictionary, furnace, and GregTech r
 
 The executor uses standard Minecraft container clicks for retrieval, crafting, and hotbar selection. Chest planning preserves damage and NBT, and vanilla double chests share one cache entry. The executor checks observed inventory changes, reports missing ingredients and unreachable stations, and clears its crafting grid when finished or stopped. Real GTNH gameplay verification remains required before a binary release.
 
+A production line that was approved and built in full is saved per server in `config/gtnh-ai-bot-lines-<hash>.json`. `tendLine` restocks and empties such a line, once or at an interval, after checking in the world that every block still stands as built. It fetches from and stores in remembered chests with the same code as crafting, opens only the line's own buffers, tanks and output chest, and ends with a failure when the line needs the player.
+
 ## Data
 
 SQLite stores settings, run state, events, and cached knowledge. OpenAI OAuth tokens and API keys are never stored in these tables. Runs found active after a restart are marked interrupted and require explicit user resume.

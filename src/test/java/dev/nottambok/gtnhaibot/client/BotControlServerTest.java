@@ -108,4 +108,30 @@ class BotControlServerTest {
         assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
         assertEquals("[CRAFT(minecraft:stick,1)]", controller.listTasks());
     }
+
+    @Test
+    void tendsLinesOnlyWithinBounds() {
+        ClientBotController controller = new ClientBotController();
+        BotControlServer server = new BotControlServer(
+            controller,
+            new PairingManager("01234567890123456789012345678901"));
+        JsonObject action = new JsonObject();
+        action.addProperty("type", "tendLine");
+        action.addProperty("planId", "plan-1");
+        action.addProperty("passes", 6);
+        action.addProperty("intervalMinutes", 61);
+        assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        action.addProperty("intervalMinutes", 60);
+        for (int passes : new int[] { 0, 1001 }) {
+            action.addProperty("passes", passes);
+            assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        }
+        action.addProperty("passes", 6);
+        action.addProperty("planId", "plan-1 1000");
+        assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        assertEquals("[]", controller.listTasks());
+        action.addProperty("planId", "plan-1");
+        server.executeAction("12345678-abcd", action);
+        assertEquals("[TEND(plan-1,0/6)]", controller.listTasks());
+    }
 }

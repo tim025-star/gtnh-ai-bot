@@ -45,19 +45,7 @@ public final class BuildExecutor {
     }
 
     /** What the bot around the executor does for it. */
-    public interface Host {
-
-        PlayerNavigator.Step walk(Goal goal, String key);
-
-        String walkFailure();
-
-        StackKey keyOf(ItemStack stack);
-
-        /** How many of the item the remembered chests the bot can use hold. */
-        int stored(StackKey key);
-
-        /** Starts taking the items out of the remembered chests; the executor is next ticked once that is over. */
-        void fetch(Map<StackKey, Integer> items);
+    public interface Host extends WorkHost {
 
         /**
          * Sets a machine setting through its GUI, confirmed by the server. Null while it works, empty once it is set,
@@ -66,8 +54,6 @@ public final class BuildExecutor {
         String set(Pos machine, GregTechMachines.Setting setting, boolean value);
 
         void blockChanged(Pos at);
-
-        void progress(String phase, String message);
 
         /** Tells what a build stopped now would leave behind, or null for nothing. */
         void unfinished(String planId, String what);
@@ -141,7 +127,7 @@ public final class BuildExecutor {
         mc = minecraft;
         player = bot;
         if (world == null || world.world != mc.theWorld) {
-            world = new BuildWorld(mc.theWorld, plan);
+            world = new BuildWorld(mc.theWorld, plan.placements);
             grid = new WorldBlockGrid(mc.theWorld);
         }
         if (mc.theWorld.provider.dimensionId != plan.dimension) {
@@ -667,12 +653,11 @@ public final class BuildExecutor {
         TileEntity tile = world.tile(BuildRules.at(placement));
         if (GregTechBlocks.meta(tile) == null) return null;
         boolean basic = GregTechBlocks.isBasicMachine(GregTechBlocks.meta(tile));
-        if (basic && placement.facing >= 0 && GregTechBlocks.mainFacing(tile) != placement.facing)
+        if (world.isFaceTurned(placement))
             return new Fix(placement, placement.facing, GregTechBlocks.WRENCH, true, "turning its face", null);
-        int front = basic ? placement.outputSide : frontOf(placement);
-        if (front >= 0 && GregTechBlocks.frontFacing(tile) != front) return new Fix(
+        if (world.isFrontTurned(placement)) return new Fix(
             placement,
-            GregTechBlocks.wrenchSide(GregTechBlocks.meta(tile), front),
+            GregTechBlocks.wrenchSide(GregTechBlocks.meta(tile), world.frontOf(placement)),
             GregTechBlocks.WRENCH,
             false,
             basic ? "setting its output" : "turning it",
@@ -696,11 +681,6 @@ public final class BuildExecutor {
             || world.isLinked(BuildRules.beside(BuildRules.at(carrier), side), side ^ 1);
         if (linked == wanted) return null;
         return new Fix(carrier, side, toolFor(carrier), false, wanted ? "connecting it" : "disconnecting it", null);
-    }
-
-    /** The side the front of anything but a basic machine goes on: GregTech keeps no separate output side for those. */
-    private static int frontOf(Placement placement) {
-        return placement.facing >= 0 ? placement.facing : placement.outputSide;
     }
 
     /** What is still wrong with a block no tool click would change, or null. */
@@ -875,7 +855,7 @@ public final class BuildExecutor {
 
     /** The side a block's front should have from the start, which it takes from where the player looks, or -1. */
     private static int facingToPlace(Placement placement, Object prototype) {
-        if (!GregTechBlocks.isBasicMachine(prototype)) return frontOf(placement);
+        if (!GregTechBlocks.isBasicMachine(prototype)) return BuildWorld.plainFrontOf(placement);
         // A basic machine first outputs opposite its face, so facing away from the output may save the wrench.
         return placement.facing >= 0 ? placement.facing : placement.outputSide >= 2 ? placement.outputSide ^ 1 : -1;
     }
@@ -996,12 +976,11 @@ public final class BuildExecutor {
     }
 
     private static String listed(List<String> what) {
-        StringBuilder text = new StringBuilder();
-        for (int i = 0; i < Math.min(what.size(), MAX_LISTED); i++) text.append(i == 0 ? "" : ", ")
-            .append(what.get(i));
-        if (what.size() > MAX_LISTED) text.append(" and ")
-            .append(what.size() - MAX_LISTED)
-            .append(" more");
-        return text.toString();
+        return listed(what, MAX_LISTED);
+    }
+
+    static String listed(List<String> what, int most) {
+        String text = String.join(", ", what.subList(0, Math.min(what.size(), most)));
+        return what.size() > most ? text + " and " + (what.size() - most) + " more" : text;
     }
 }

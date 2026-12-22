@@ -29,6 +29,7 @@ class BuildPlansTest {
                 Collections.<Placement>emptyList(),
                 Collections.<StackKey, Integer>emptyMap(),
                 Collections.<String>emptyList(),
+                Collections.<Station>emptyList(),
                 ""));
     }
 

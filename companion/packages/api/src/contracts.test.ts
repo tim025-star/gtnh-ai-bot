@@ -80,6 +80,8 @@ describe("public contracts", () => {
 			perMinute: 1,
 			voltage: "LV" as const,
 			planId: "",
+			passes: 1,
+			intervalMinutes: 1,
 			command: "",
 			question: "",
 			summary: "",
@@ -147,6 +149,28 @@ describe("public contracts", () => {
 			rationale: base.rationale,
 			action: { type: "buildLine", planId: "p-1" },
 		});
+		const tendLine = { planId: "p-1", passes: 6, intervalMinutes: 10 };
+		expect(
+			parseAgentDecision({ ...base, actionType: "tendLine", ...tendLine }),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: { type: "tendLine", ...tendLine },
+		});
+		for (const outOfRange of [
+			{ passes: 0 },
+			{ passes: 1001 },
+			{ intervalMinutes: 0 },
+			{ intervalMinutes: 61 },
+		])
+			expect(() =>
+				parseAgentDecision({
+					...base,
+					actionType: "tendLine",
+					...tendLine,
+					...outOfRange,
+				}),
+			).toThrow();
 		for (const planId of ["", "p 1; stop"])
 			expect(() =>
 				parseAgentDecision({ ...base, actionType: "buildLine", planId }),

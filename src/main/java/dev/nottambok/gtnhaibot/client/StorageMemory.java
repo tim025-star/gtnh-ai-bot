@@ -1,18 +1,7 @@
 package dev.nottambok.gtnhaibot.client;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.io.Reader;
-import java.io.Writer;
-import java.nio.charset.Charset;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -22,7 +11,6 @@ import java.util.Map;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 
 import dev.nottambok.gtnhaibot.client.crafting.StackKey;
 
@@ -62,7 +50,6 @@ final class StorageMemory {
     private static final int FORMAT_VERSION = 1;
     private static final int MAX_COORDINATE = 30000000;
     private static final int MAX_NAV_FAILURES = 100;
-    private static final Charset UTF8 = Charset.forName("UTF-8");
 
     private final File file;
     private final Map<ChestKey, Chest> chests = new LinkedHashMap<ChestKey, Chest>();
@@ -72,43 +59,21 @@ final class StorageMemory {
         this.file = file;
     }
 
-    /** The memory file of a server, named by a hash so the address itself is never written to disk. */
+    /** The memory file of a server. */
     static File fileFor(File directory, String serverIdentity) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                .digest(serverIdentity.getBytes(UTF8));
-            StringBuilder hex = new StringBuilder("gtnh-ai-bot-storage-");
-            for (byte b : digest) hex.append(String.format("%02x", b & 0xff));
-            return new File(
-                directory,
-                hex.append(".json")
-                    .toString());
-        } catch (Exception ex) {
-            throw new IllegalStateException("SHA-256 is unavailable", ex);
-        }
+        return JsonFile.of(directory, "gtnh-ai-bot-storage-", serverIdentity);
     }
 
     /** Loads a memory file; a missing, oversized, or unreadable file yields an empty memory. */
     static StorageMemory load(File file, long now) {
         StorageMemory memory = new StorageMemory(file);
-        if (file == null || !file.isFile() || file.length() > MAX_FILE_BYTES) return memory;
-        Reader in = null;
-        try {
-            in = new InputStreamReader(new FileInputStream(file), UTF8);
-            JsonElement root = new JsonParser().parse(in);
-            if (!root.isJsonObject()) return memory;
-            JsonElement records = root.getAsJsonObject()
-                .get("chests");
-            if (records == null || !records.isJsonArray()) return memory;
-            for (JsonElement record : records.getAsJsonArray()) {
-                if (memory.chests.size() >= MAX_CHESTS) break;
-                Chest chest = parseChest(record, now);
-                if (chest != null) memory.chests.put(chest.key, chest);
-            }
-        } catch (Exception ignored) {
-            memory.chests.clear();
-        } finally {
-            closeQuietly(in);
+        JsonObject root = JsonFile.read(file, MAX_FILE_BYTES);
+        JsonElement records = root == null ? null : root.get("chests");
+        if (records == null || !records.isJsonArray()) return memory;
+        for (JsonElement record : records.getAsJsonArray()) {
+            if (memory.chests.size() >= MAX_CHESTS) break;
+            Chest chest = parseChest(record, now);
+            if (chest != null) memory.chests.put(chest.key, chest);
         }
         return memory;
     }
@@ -139,7 +104,8 @@ final class StorageMemory {
                 for (Map.Entry<String, JsonElement> item : items.getAsJsonObject()
                     .entrySet()) {
                     if (chest.items.size() >= MAX_ITEMS_PER_CHEST) return null;
-                    StackKey key = parseKey(item.getKey());
+                    StackKey key = item.getKey()
+                        .length() > MAX_ITEM_KEY_LENGTH ? null : StackKey.parseCanonical(item.getKey());
                     int count = item.getValue()
                         .getAsInt();
                     if (key == null || count <= 0) return null;
@@ -177,23 +143,6 @@ final class StorageMemory {
         }
     }
 
-    /** Parses {@link StackKey#canonical()}: {@code itemId@damage}, optionally followed by {@code #nbt}. */
-    static StackKey parseKey(String canonical) {
-        if (canonical == null || canonical.length() > MAX_ITEM_KEY_LENGTH) return null;
-        int at = canonical.indexOf('@');
-        if (at < 1) return null;
-        int hash = canonical.indexOf('#', at);
-        String damage = hash < 0 ? canonical.substring(at + 1) : canonical.substring(at + 1, hash);
-        try {
-            int value = Integer.parseInt(damage);
-            if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) return null;
-            return new StackKey(canonical.substring(0, at), value, hash < 0 ? "" : canonical.substring(hash + 1));
-        } catch (RuntimeException malformed) {
-            return null;
-        }
-    }
-
-    /** Writes the memory to a temporary file and renames it over the old one, so a crash never leaves half a file. */
     void save() throws IOException {
         if (file == null) {
             dirty = false;
@@ -204,26 +153,7 @@ final class StorageMemory {
         JsonObject root = new JsonObject();
         root.addProperty("version", FORMAT_VERSION);
         root.add("chests", records);
-        File directory = file.getAbsoluteFile()
-            .getParentFile();
-        if (directory != null && !directory.isDirectory() && !directory.mkdirs())
-            throw new IOException("Cannot create " + directory);
-        File temp = new File(directory, file.getName() + ".tmp");
-        Writer out = new OutputStreamWriter(new FileOutputStream(temp), UTF8);
-        try {
-            out.write(root.toString());
-        } finally {
-            out.close();
-        }
-        try {
-            Files.move(
-                temp.toPath(),
-                file.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException ex) {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        }
+        JsonFile.write(file, root);
         dirty = false;
     }
 
@@ -338,12 +268,6 @@ final class StorageMemory {
 
     int size() {
         return chests.size();
-    }
-
-    private static void closeQuietly(Reader in) {
-        try {
-            if (in != null) in.close();
-        } catch (IOException ignored) {}
     }
 
     static final class ChestKey {

@@ -89,14 +89,18 @@ public final class BuildPlanner {
         public final int width, depth;
         final List<Placement> placements;
         private final List<Note> notes;
+        /** With places in the layout, on its floor. */
+        private final List<Station> stations;
         /** The fuel burnt. */
         public final String fuel;
 
-        private Layout(int width, int depth, List<Placement> placements, List<Note> notes, String fuel) {
+        private Layout(int width, int depth, List<Placement> placements, List<Note> notes, List<Station> stations,
+            String fuel) {
             this.width = width;
             this.depth = depth;
             this.placements = placements;
             this.notes = notes;
+            this.stations = stations;
             this.fuel = fuel;
         }
     }
@@ -146,6 +150,7 @@ public final class BuildPlanner {
     private final Map<String, List<int[]>> fluidPipes = new LinkedHashMap<String, List<int[]>>();
     private final List<Placement> covers = new ArrayList<Placement>();
     private final List<Note> notes = new ArrayList<Note>();
+    private final List<Station> stations = new ArrayList<Station>();
     /** The first free column. */
     private int cursor;
 
@@ -171,6 +176,11 @@ public final class BuildPlanner {
         int storeX = last.lastX() + 1;
         int storeZ = last.count == 1 ? MACHINES : OUTPUTS;
         storage.add(block(Kind.STORAGE, store, storeX, storeZ, fluid ? SOUTH : -1, "output of the line"));
+        Map<StackKey, Double> made = new LinkedHashMap<StackKey, Double>();
+        made.put(target.key, design.perMinute);
+        for (Map.Entry<StackKey, Double> byproduct : target.byproducts.entrySet())
+            made.putIfAbsent(byproduct.getKey(), byproduct.getValue());
+        stations.add(new Station(Station.Role.OUTPUT, storeX, 0, storeZ, made));
         if (last.count == 1) stand(last, EAST);
         else {
             stand(last, SOUTH);
@@ -398,8 +408,13 @@ public final class BuildPlanner {
     private void buffer(Set<StackKey> items, int x, int z, LineDesign.Step step) throws Refusal {
         int tier = design.dominantTier();
         double rate = 0.0D;
-        for (LineDesign.Flow flow : step.inputs)
-            if (flow.fromStep == 0 && items.contains(flow.key)) rate += flow.perMinute;
+        Map<StackKey, Double> taken = new LinkedHashMap<StackKey, Double>();
+        for (LineDesign.Flow flow : step.inputs) {
+            if (flow.fromStep != 0 || !items.contains(flow.key)) continue;
+            rate += flow.perMinute;
+            Double known = taken.get(flow.key);
+            taken.put(flow.key, flow.perMinute + (known == null ? 0.0D : known));
+        }
         int most = Parts.bufferItemsPerMinute(tier, items.size());
         StringBuilder load = new StringBuilder();
         for (StackKey item : items) load.append(load.length() == 0 ? "" : ", ")
@@ -427,6 +442,7 @@ public final class BuildPlanner {
                 -1,
                 null,
                 "input of step #" + step.number + ": " + load));
+        stations.add(new Station(Station.Role.INPUT, x, 0, z, taken));
         notes.add(new Note("load " + load + " into the " + buffer, x, z));
     }
 
@@ -442,6 +458,7 @@ public final class BuildPlanner {
                 + " L/t of an LV pump; ask for less a minute");
         storage.add(block(Kind.STORAGE, need(parts.tank, "Super Tank"), x, z, -1, "input of " + what));
         covers.add(pump(x, z, side, label(fluid)));
+        stations.add(new Station(Station.Role.INPUT, x, 0, z, Collections.singletonMap(fluid, rate * 1200.0D)));
         notes.add(new Note("fill the Super Tank with " + label(fluid) + " by hand or by a pipe", x, z));
     }
 
@@ -562,6 +579,13 @@ public final class BuildPlanner {
             fluidRun(placements, option.fuel, litresPerTick, cells);
         }
         placements.add(pump(firstGenerator, tankZ, SOUTH, option.fuel));
+        stations.add(
+            new Station(
+                Station.Role.FUEL,
+                firstGenerator,
+                0,
+                tankZ,
+                Collections.singletonMap(Fluids.bulk(option.fuel), litresPerTick * 1200.0D)));
         for (int x = east; x >= west; x--) placements.add(cable(cable, x, "power cable"));
         for (int x = firstGenerator; x <= lastGenerator; x++)
             placements.add(cable(cable, x, "power cable of the generators"));
@@ -614,6 +638,9 @@ public final class BuildPlanner {
                 placement.side));
         List<Note> movedNotes = new ArrayList<Note>();
         for (Note note : notes) movedNotes.add(new Note(note.text, note.x - minX + MARGIN, note.z - minZ + MARGIN));
+        List<Station> movedStations = new ArrayList<Station>();
+        for (Station station : stations)
+            movedStations.add(station.at(station.x - minX + MARGIN, station.y, station.z - minZ + MARGIN));
         for (LineDesign.Raw raw : design.raws)
             if (raw.source == LineDesign.Source.MISSING || raw.source == LineDesign.Source.SHORT) movedNotes
                 .add(new Note("the base " + (raw.stock > 0L ? "is short of " : "has no ") + label(raw.key), -1, -1));
@@ -623,7 +650,7 @@ public final class BuildPlanner {
                     + " planned block back as planned, undoing changes made to them by hand",
                 -1,
                 -1));
-        return new Layout(width, maxZ - minZ + 1 + 2 * MARGIN, moved, movedNotes, fuel);
+        return new Layout(width, maxZ - minZ + 1 + 2 * MARGIN, moved, movedNotes, movedStations, fuel);
     }
 
     private static Placement at(Placement placement, int x, int y, int z, int facing, int outputSide, int side) {
@@ -664,6 +691,11 @@ public final class BuildPlanner {
         for (Note note : layout.notes) {
             int[] at = note.x < 0 ? null : world(layout, site, note.x, note.z);
             notes.add(at == null ? note.text : note.text + " (" + at[0] + "," + site.y + "," + at[1] + ")");
+        }
+        List<Station> stations = new ArrayList<Station>();
+        for (Station station : layout.stations) {
+            int[] at = world(layout, site, station.x, station.z);
+            stations.add(station.at(at[0], site.y + station.y, at[1]));
         }
         int maxX = site.x + (site.turned ? layout.depth : layout.width) - 1;
         int maxY = site.y + HEIGHT - 1;
@@ -727,6 +759,7 @@ public final class BuildPlanner {
             placements,
             materials,
             notes,
+            stations,
             out.toString());
     }
 

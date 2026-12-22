@@ -1,6 +1,7 @@
 package dev.nottambok.gtnhaibot.client.build;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import net.minecraft.block.Block;
@@ -25,9 +26,9 @@ final class BuildWorld implements BuildRules.Site, VoltageCheck.Grid {
     final World world;
     private final Map<Pos, Placement> blocks = new HashMap<Pos, Placement>();
 
-    BuildWorld(World world, BuildPlan plan) {
+    BuildWorld(World world, List<Placement> placements) {
         this.world = world;
-        for (Placement placement : plan.placements)
+        for (Placement placement : placements)
             if (placement.kind != Placement.Kind.COVER) blocks.put(BuildRules.at(placement), placement);
     }
 
@@ -135,6 +136,33 @@ final class BuildWorld implements BuildRules.Site, VoltageCheck.Grid {
         return block instanceof BlockChest || block instanceof BlockFurnace || block instanceof BlockDispenser
             ? world.getBlockMetadata(at.x, at.y, at.z) & 7
             : -1;
+    }
+
+    // ---- turning ----
+
+    /** Whether a built basic machine's face is on another side than planned. */
+    boolean isFaceTurned(Placement placement) {
+        TileEntity tile = tile(BuildRules.at(placement));
+        return placement.facing >= 0 && GregTechBlocks.isBasicMachine(GregTechBlocks.meta(tile))
+            && GregTechBlocks.mainFacing(tile) != placement.facing;
+    }
+
+    /** Whether a built GregTech block's front is on another side than planned. */
+    boolean isFrontTurned(Placement placement) {
+        TileEntity tile = tile(BuildRules.at(placement));
+        int front = frontOf(placement);
+        return front >= 0 && GregTechBlocks.meta(tile) != null && GregTechBlocks.frontFacing(tile) != front;
+    }
+
+    /** The side the front of the built block should be on, or -1 when it does not matter. */
+    int frontOf(Placement placement) {
+        return GregTechBlocks.isBasicMachine(GregTechBlocks.meta(tile(BuildRules.at(placement)))) ? placement.outputSide
+            : plainFrontOf(placement);
+    }
+
+    /** The side the front of anything but a basic machine goes on: GregTech keeps no separate output side for those. */
+    static int plainFrontOf(Placement placement) {
+        return placement.facing >= 0 ? placement.facing : placement.outputSide;
     }
 
     // ---- connections ----

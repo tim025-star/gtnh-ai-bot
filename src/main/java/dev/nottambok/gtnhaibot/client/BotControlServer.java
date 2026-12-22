@@ -244,9 +244,16 @@ public class BotControlServer {
                     boundedInt(action, "perMinute", 1, 100000),
                     limitedString(action, "voltage", 8)));
         } else if ("buildLine".equals(type)) {
-            String planId = string(action, "planId");
-            if (!planId.matches("[A-Za-z0-9_-]{1,40}")) throw new BadRequest(400, "planId is invalid");
-            result = controller.enqueueFromWeb(actionId, type, "buildline " + planId);
+            result = controller.enqueueFromWeb(actionId, type, "buildline " + planId(action));
+        } else if ("tendLine".equals(type)) {
+            result = controller.enqueueFromWeb(
+                actionId,
+                type,
+                "tendline " + planId(action)
+                    + " "
+                    + boundedInt(action, "passes", 1, ClientBotController.MAX_PASSES)
+                    + " "
+                    + boundedInt(action, "intervalMinutes", 1, ClientBotController.MAX_PASS_MINUTES));
         } else if ("eat".equals(type)) {
             String item = action.has("item") ? string(action, "item").trim() : "";
             if (item.length() > 160 || item.indexOf('\n') >= 0 || item.indexOf('\r') >= 0)
@@ -330,6 +337,12 @@ public class BotControlServer {
 
     private static int y(JsonObject object) {
         return boundedInt(object, "y", 0, 255);
+    }
+
+    private static String planId(JsonObject action) {
+        String planId = string(action, "planId");
+        if (!planId.matches("[A-Za-z0-9_-]{1,40}")) throw new BadRequest(400, "planId is invalid");
+        return planId;
     }
 
     private static int boundedInt(JsonObject object, String key, int min, int max) {

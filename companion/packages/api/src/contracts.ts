@@ -3,6 +3,11 @@ import { z } from "zod";
 const coordinate = z.number().int().min(-30_000_000).max(30_000_000);
 const side = z.number().int().min(0).max(5);
 const euPerTick = z.number().int().min(1).max(2_147_483_647);
+const planId = z.string().regex(/^[A-Za-z0-9_-]{1,40}$/);
+// The mod's own bounds. A goal's time limit is tighter, which the instructions tell
+// the planner, since a decision that fails to parse ends the goal.
+const passes = z.number().int().min(1).max(1000);
+const intervalMinutes = z.number().int().min(1).max(60);
 const perMinute = z.number().int().min(1).max(100_000);
 // GregTech voltage tiers; its fuel generators exist up to IV.
 const voltageTier = z.enum([
@@ -100,7 +105,13 @@ export const botActionSchema = z.discriminatedUnion("type", [
 	}),
 	z.object({
 		type: z.literal("buildLine"),
-		planId: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/),
+		planId,
+	}),
+	z.object({
+		type: z.literal("tendLine"),
+		planId,
+		passes,
+		intervalMinutes,
 	}),
 	z.object({
 		type: z.literal("eat"),
@@ -174,6 +185,7 @@ const agentDecisionWireSchema = z.object({
 		"designLine",
 		"planBuild",
 		"buildLine",
+		"tendLine",
 		"eat",
 		"command",
 		"none",
@@ -192,6 +204,8 @@ const agentDecisionWireSchema = z.object({
 	perMinute,
 	voltage: voltageTier,
 	planId: z.string().max(40),
+	passes,
+	intervalMinutes,
 	command: z.string().max(100),
 	question: z.string().max(500),
 	summary: z.string().max(1000),
@@ -286,6 +300,14 @@ export function parseAgentDecision(value: unknown): AgentDecision {
 					break;
 				case "buildLine":
 					action = { type: wire.actionType, planId: wire.planId };
+					break;
+				case "tendLine":
+					action = {
+						type: wire.actionType,
+						planId: wire.planId,
+						passes: wire.passes,
+						intervalMinutes: wire.intervalMinutes,
+					};
 					break;
 				case "eat":
 					action = { type: wire.actionType, item: wire.item };
