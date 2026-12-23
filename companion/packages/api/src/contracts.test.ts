@@ -71,9 +71,18 @@ describe("public contracts", () => {
 			z: -10,
 			player: "",
 			side: 0,
+			setting: "",
+			value: false,
 			item: "",
 			count: 1,
 			query: "",
+			euPerTick: 1,
+			perMinute: 1,
+			voltage: "LV" as const,
+			planId: "",
+			passes: 1,
+			intervalMinutes: 1,
+			command: "",
 			question: "",
 			summary: "",
 			error: "",
@@ -83,6 +92,104 @@ describe("public contracts", () => {
 			rationale: base.rationale,
 			action: { type: "goto", x: 10, y: 64, z: -10 },
 		});
+		expect(
+			parseAgentDecision({
+				...base,
+				actionType: "configure",
+				setting: "itemAutoOutput",
+			}),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: {
+				type: "configure",
+				x: 10,
+				y: 64,
+				z: -10,
+				setting: "itemAutoOutput",
+				value: false,
+			},
+		});
+		expect(() =>
+			parseAgentDecision({ ...base, actionType: "configure", setting: "" }),
+		).toThrow();
+		expect(
+			parseAgentDecision({
+				...base,
+				actionType: "designLine",
+				item: "gregtech:gt.metaitem.01@17305",
+				perMinute: 10,
+				voltage: "MV",
+			}),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: {
+				type: "designLine",
+				item: "gregtech:gt.metaitem.01@17305",
+				perMinute: 10,
+				voltage: "MV",
+			},
+		});
+		expect(() =>
+			parseAgentDecision({ ...base, actionType: "designLine", perMinute: 0 }),
+		).toThrow();
+		const planBuild = {
+			item: "gregtech:gt.metaitem.01@17305",
+			perMinute: 10,
+			voltage: "LV",
+		};
+		expect(
+			parseAgentDecision({ ...base, actionType: "planBuild", ...planBuild }),
+		).toMatchObject({ action: { type: "planBuild", ...planBuild } });
+		expect(
+			parseAgentDecision({ ...base, actionType: "buildLine", planId: "p-1" }),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: { type: "buildLine", planId: "p-1" },
+		});
+		const tendLine = { planId: "p-1", passes: 6, intervalMinutes: 10 };
+		expect(
+			parseAgentDecision({ ...base, actionType: "tendLine", ...tendLine }),
+		).toEqual({
+			kind: "action",
+			rationale: base.rationale,
+			action: { type: "tendLine", ...tendLine },
+		});
+		for (const outOfRange of [
+			{ passes: 0 },
+			{ passes: 1001 },
+			{ intervalMinutes: 0 },
+			{ intervalMinutes: 61 },
+		])
+			expect(() =>
+				parseAgentDecision({
+					...base,
+					actionType: "tendLine",
+					...tendLine,
+					...outOfRange,
+				}),
+			).toThrow();
+		for (const planId of ["", "p 1; stop"])
+			expect(() =>
+				parseAgentDecision({ ...base, actionType: "buildLine", planId }),
+			).toThrow();
+		expect(
+			parseAgentDecision({
+				...base,
+				actionType: "command",
+				command: "/time set day",
+			}),
+		).toMatchObject({ action: { type: "command", command: "/time set day" } });
+		for (const command of [
+			"/gtnhbot approve p-1 1234",
+			"/GTNHBot stop",
+			'/tellraw @p {"clickEvent":{"value":"/gtnhbot approve p-1"}}',
+		])
+			expect(() =>
+				parseAgentDecision({ ...base, actionType: "command", command }),
+			).toThrow("/gtnhbot");
 		expect(() => parseAgentDecision({ ...base, actionType: "none" })).toThrow(
 			"did not include an action type",
 		);

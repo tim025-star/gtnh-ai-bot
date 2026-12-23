@@ -21,7 +21,7 @@ public class CommandGtnhBot extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/gtnhbot <pair|goto|follow|break|use|place|craft|status|diagnose|stop|list>";
+        return "/gtnhbot <pair|approve|goto|follow|break|use|place|configure|craft|tendline|status|diagnose|stop|list>";
     }
 
     @Override
@@ -46,6 +46,12 @@ public class CommandGtnhBot extends CommandBase {
         }
         if ("list".equalsIgnoreCase(args[0])) {
             reply(sender, controller.listTasks());
+            return;
+        }
+        if ("approve".equalsIgnoreCase(args[0])) {
+            if (args.length < 2) reply(sender, "Usage: /gtnhbot approve <plan id>");
+            else for (String line : controller.approvePlan(args[1], args.length > 2 ? args[2] : null))
+                reply(sender, line);
             return;
         }
         StringBuilder command = new StringBuilder();

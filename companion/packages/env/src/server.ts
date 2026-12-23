@@ -10,6 +10,8 @@ export const env = createEnv({
 		WEB_ORIGIN: z.url().default("http://127.0.0.1:3001"),
 		MINECRAFT_URL: z.url().default("http://127.0.0.1:8246"),
 		CODEX_PATH: z.string().optional(),
+		AGENT_PROVIDER: z.enum(["codex", "claude"]).default("codex"),
+		CLAUDE_PATH: z.string().optional(),
 		APP_DATA_DIR: z.string().optional(),
 		NODE_ENV: z
 			.enum(["development", "production", "test"])

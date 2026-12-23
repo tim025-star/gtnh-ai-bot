@@ -48,7 +48,25 @@ class LiveRecipeIndexTest {
             }
         };
 
+        Item wearingTool = new Item() {
+
+            @Override
+            public boolean hasContainerItem(ItemStack stack) {
+                return true;
+            }
+
+            @Override
+            public ItemStack getContainerItem(ItemStack stack) {
+                ItemStack worn = stack.copy();
+                worn.setTagCompound(new net.minecraft.nbt.NBTTagCompound());
+                worn.getTagCompound()
+                    .setLong("Damage", 1L);
+                return worn;
+            }
+        };
+
         assertFalse(LiveRecipeIndex.isReusableIngredient(new ItemStack(filled)));
         assertTrue(LiveRecipeIndex.isReusableIngredient(new ItemStack(tool)));
+        assertTrue(LiveRecipeIndex.isReusableIngredient(new ItemStack(wearingTool)));
     }
 }

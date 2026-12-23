@@ -49,6 +49,45 @@ class BotControlServerTest {
     }
 
     @Test
+    void configuresOnlyWhitelistedMachineSettings() {
+        ClientBotController controller = new ClientBotController();
+        BotControlServer server = new BotControlServer(
+            controller,
+            new PairingManager("01234567890123456789012345678901"));
+        JsonObject action = new JsonObject();
+        action.addProperty("type", "configure");
+        action.addProperty("x", 752);
+        action.addProperty("y", 54);
+        action.addProperty("z", -161);
+        action.addProperty("setting", "mAllowInputFromOutputSide");
+        action.addProperty("value", false);
+
+        assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        action.addProperty("setting", "itemAutoOutput");
+        server.executeAction("12345678-abce", action);
+
+        assertEquals("[CONFIGURE(752,54,-161)]", controller.listTasks());
+    }
+
+    @Test
+    void neverSendsTheModsOwnCommands() {
+        PairingManager pairing = new PairingManager("01234567890123456789012345678901");
+        ClientBotController controller = new ClientBotController(true);
+        BotControlServer server = new BotControlServer(controller, pairing);
+        JsonObject action = new JsonObject();
+        action.addProperty("type", "command");
+        for (String command : new String[] { "/gtnhbot approve p1 1234", "/GTNHBot approve p1", "/ gtnhbot stop",
+            "/tellraw @p {\"clickEvent\":{\"value\":\"/gtnhbot approve p1\"}}" }) {
+            action.addProperty("command", command);
+            assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action), command);
+        }
+        assertEquals("[]", controller.listTasks());
+        action.addProperty("command", "/time set day");
+        server.executeAction("12345678-abcd", action);
+        assertEquals("[COMMAND(0,0,0)]", controller.listTasks());
+    }
+
+    @Test
     void aDecisionCannotOverrideAnInGameCommandIssuedAfterItsSnapshot() {
         ClientBotController controller = new ClientBotController() {
 
@@ -68,5 +107,31 @@ class BotControlServerTest {
 
         assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
         assertEquals("[CRAFT(minecraft:stick,1)]", controller.listTasks());
+    }
+
+    @Test
+    void tendsLinesOnlyWithinBounds() {
+        ClientBotController controller = new ClientBotController();
+        BotControlServer server = new BotControlServer(
+            controller,
+            new PairingManager("01234567890123456789012345678901"));
+        JsonObject action = new JsonObject();
+        action.addProperty("type", "tendLine");
+        action.addProperty("planId", "plan-1");
+        action.addProperty("passes", 6);
+        action.addProperty("intervalMinutes", 61);
+        assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        action.addProperty("intervalMinutes", 60);
+        for (int passes : new int[] { 0, 1001 }) {
+            action.addProperty("passes", passes);
+            assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        }
+        action.addProperty("passes", 6);
+        action.addProperty("planId", "plan-1 1000");
+        assertThrows(IllegalArgumentException.class, () -> server.executeAction("12345678-abcd", action));
+        assertEquals("[]", controller.listTasks());
+        action.addProperty("planId", "plan-1");
+        server.executeAction("12345678-abcd", action);
+        assertEquals("[TEND(plan-1,0/6)]", controller.listTasks());
     }
 }

@@ -88,6 +88,7 @@ The dashboard supports natural-language goals and typed manual actions. The in-g
 /gtnhbot use <x> <y> <z> <side>
 /gtnhbot place <x> <y> <z> <side>
 /gtnhbot craft <item> [count]
+/gtnhbot tendline <plan id> [passes] [minutes between passes]
 /gtnhbot status [target]
 /gtnhbot diagnose [target]
 /gtnhbot stop
@@ -98,7 +99,7 @@ Only one web goal runs at a time. Every goal has independently enforced step, ac
 
 The companion waits for each Minecraft action to complete before planning the next step. Manual actions report completion or failure through dashboard notifications. An in-game command interrupts AI control, including a decision that was still being planned.
 
-Crafting uses exact registry IDs, for example `/gtnhbot craft minecraft:stick 4`. The count is the desired total in the player's inventory. The bot resolves loaded recipes and dependencies, retrieves ingredients from nearby chests, and uses the player grid or a nearby vanilla crafting table. It checks observed inventory results after standard Minecraft container clicks. Furnace and GregTech recipes are indexed for diagnosis; their machine executors are not implemented.
+Crafting uses exact registry IDs, for example `/gtnhbot craft minecraft:stick 4`. The count is the desired total in the player's inventory. The bot resolves loaded recipes and dependencies, retrieves ingredients from nearby chests, and uses the player grid or a nearby vanilla crafting table. It checks observed inventory results after standard Minecraft container clicks. It also smelts in furnaces and runs GregTech recipes in idle single-block machines (including chanced outputs, and cleanroom recipes inside a running cleanroom) and in formed multiblocks with plain GregTech buses and hatches, including recipes with several fluids. It leaves machines with covers or ME hatches alone, since they belong to automated lines.
 
 ## Development checks
 

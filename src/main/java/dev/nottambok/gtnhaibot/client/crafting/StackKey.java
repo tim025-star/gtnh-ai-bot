@@ -16,6 +16,38 @@ public final class StackKey {
         this.nbt = nbt == null ? "" : nbt;
     }
 
+    /**
+     * Parses an item request: a registry id, optionally followed by {@code @damage} to name one variant, as GregTech
+     * parts all share a handful of item ids. Without a damage value every variant matches.
+     */
+    public static StackKey parse(String query) {
+        String trimmed = query == null ? "" : query.trim();
+        int at = trimmed.lastIndexOf('@');
+        if (at > 0 && at < trimmed.length() - 1) {
+            try {
+                return new StackKey(trimmed.substring(0, at), Integer.parseInt(trimmed.substring(at + 1)), "");
+            } catch (NumberFormatException ignored) {}
+        }
+        return new StackKey(trimmed, WILDCARD_DAMAGE, "");
+    }
+
+    /**
+     * Parses {@link #canonical()}: {@code itemId@damage}, optionally followed by {@code #nbt}. Null for anything else.
+     */
+    public static StackKey parseCanonical(String canonical) {
+        int at = canonical == null ? -1 : canonical.indexOf('@');
+        if (at < 1) return null;
+        int hash = canonical.indexOf('#', at);
+        String damage = hash < 0 ? canonical.substring(at + 1) : canonical.substring(at + 1, hash);
+        try {
+            int value = Integer.parseInt(damage);
+            if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) return null;
+            return new StackKey(canonical.substring(0, at), value, hash < 0 ? "" : canonical.substring(hash + 1));
+        } catch (RuntimeException malformed) {
+            return null;
+        }
+    }
+
     public String getItemId() {
         return itemId;
     }

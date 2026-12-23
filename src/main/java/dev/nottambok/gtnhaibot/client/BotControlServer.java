@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.Locale;
 import java.util.concurrent.Callable;
 
 import com.google.gson.JsonElement;
@@ -14,6 +15,8 @@ import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+
+import dev.nottambok.gtnhaibot.client.machines.GregTechMachines;
 
 public class BotControlServer {
 
@@ -183,6 +186,27 @@ public class BotControlServer {
                     + coordinate(action, "z")
                     + " "
                     + boundedInt(action, "side", 0, 5));
+        } else if ("configure".equals(type)) {
+            String setting = string(action, "setting");
+            if (GregTechMachines.Setting.byId(setting) == null)
+                throw new BadRequest(400, "setting is not one the bot may change");
+            JsonElement value = action.get("value");
+            if (value == null || !value.isJsonPrimitive()
+                || !value.getAsJsonPrimitive()
+                    .isBoolean())
+                throw new BadRequest(400, "value must be true or false");
+            result = controller.enqueueFromWeb(
+                actionId,
+                type,
+                "configure " + coordinate(action, "x")
+                    + " "
+                    + y(action)
+                    + " "
+                    + coordinate(action, "z")
+                    + " "
+                    + setting
+                    + " "
+                    + value.getAsBoolean());
         } else if ("craft".equals(type)) {
             result = controller.enqueueFromWeb(
                 actionId,
@@ -196,6 +220,60 @@ public class BotControlServer {
             if (query.length() > 160 || query.indexOf('\n') >= 0 || query.indexOf('\r') >= 0)
                 throw new BadRequest(400, "query is invalid");
             result = controller.completeImmediateAction(actionId, type, controller.diagnose(query));
+        } else if ("powerPlan".equals(type)) {
+            result = controller.completeImmediateAction(
+                actionId,
+                type,
+                controller.powerPlan(
+                    boundedInt(action, "euPerTick", 1, Integer.MAX_VALUE),
+                    limitedString(action, "voltage", 8)));
+        } else if ("designLine".equals(type)) {
+            result = controller.completeImmediateAction(
+                actionId,
+                type,
+                controller.designLine(
+                    limitedString(action, "item", 160),
+                    boundedInt(action, "perMinute", 1, 100000),
+                    limitedString(action, "voltage", 8)));
+        } else if ("planBuild".equals(type)) {
+            result = controller.completeImmediateAction(
+                actionId,
+                type,
+                controller.planBuild(
+                    limitedString(action, "item", 160),
+                    boundedInt(action, "perMinute", 1, 100000),
+                    limitedString(action, "voltage", 8)));
+        } else if ("buildLine".equals(type)) {
+            result = controller.enqueueFromWeb(actionId, type, "buildline " + planId(action));
+        } else if ("tendLine".equals(type)) {
+            result = controller.enqueueFromWeb(
+                actionId,
+                type,
+                "tendline " + planId(action)
+                    + " "
+                    + boundedInt(action, "passes", 1, ClientBotController.MAX_PASSES)
+                    + " "
+                    + boundedInt(action, "intervalMinutes", 1, ClientBotController.MAX_PASS_MINUTES));
+        } else if ("eat".equals(type)) {
+            String item = action.has("item") ? string(action, "item").trim() : "";
+            if (item.length() > 160 || item.indexOf('\n') >= 0 || item.indexOf('\r') >= 0)
+                throw new BadRequest(400, "item is invalid");
+            result = controller.enqueueFromWeb(actionId, type, item.isEmpty() ? "eat" : "eat " + item);
+        } else if ("command".equals(type)) {
+            String command = string(action, "command").trim();
+            if (!command.startsWith("/") || command.length() < 2
+                || command.length() > 100
+                || command.indexOf('\n') >= 0
+                || command.indexOf('\r') >= 0)
+                throw new BadRequest(400, "command must be one slash command of at most 100 characters");
+            // The mod's own commands are the player's, such as approving a build. Commands go straight to the server,
+            // but one such as /tellraw can put a link in chat that runs a client command when clicked.
+            if (command.toLowerCase(Locale.ROOT)
+                .contains("gtnhbot")) throw new BadRequest(400, "the bot may not use /gtnhbot commands");
+            if (!controller.areServerCommandsAllowed()) throw new BadRequest(
+                403,
+                "Server commands are disabled; set allowServerCommands=true in config/gtnh-ai-bot.properties");
+            result = controller.enqueueServerCommand(actionId, command);
         } else {
             throw new BadRequest(400, "Unknown action type");
         }
@@ -259,6 +337,12 @@ public class BotControlServer {
 
     private static int y(JsonObject object) {
         return boundedInt(object, "y", 0, 255);
+    }
+
+    private static String planId(JsonObject action) {
+        String planId = string(action, "planId");
+        if (!planId.matches("[A-Za-z0-9_-]{1,40}")) throw new BadRequest(400, "planId is invalid");
+        return planId;
     }
 
     private static int boundedInt(JsonObject object, String key, int min, int max) {

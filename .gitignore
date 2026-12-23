@@ -1,7 +1,7 @@
 .gradle/
 .vscode/
 bin/
-build/
+/build/
 run/
 /config/
 logs/

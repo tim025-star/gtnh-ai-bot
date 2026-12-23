@@ -13,7 +13,7 @@
 		"@companion/api": "workspace:*",
 		"@companion/db": "workspace:*",
 		"@companion/env": "workspace:*",
-		"@hono/node-server": "^2.0.12",
+		"@hono/node-server": "^2.1.13",
 		"@hono/trpc-server": "^0.4.2",
 		"@libsql/win32-x64-msvc": "0.5.29",
 		"@openai/codex": "0.146.0",

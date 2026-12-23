@@ -13,6 +13,7 @@ public class PairingManager {
     private static final File CONFIG_FILE = new File("config/gtnh-ai-bot.properties");
     private final SecureRandom random = new SecureRandom();
     private final String token;
+    private boolean serverCommandsAllowed;
     private String activeCode;
     private long activeCodeExpiresAt;
 
@@ -41,6 +42,11 @@ public class PairingManager {
         return token;
     }
 
+    /** Whether the companion may send slash commands (cheats) as the player. Off unless enabled in the config file. */
+    public boolean areServerCommandsAllowed() {
+        return serverCommandsAllowed;
+    }
+
     public boolean authenticate(String candidate) {
         return constantTimeEquals(token, candidate == null ? "" : candidate);
     }
@@ -60,6 +66,9 @@ public class PairingManager {
                 FileInputStream input = new FileInputStream(CONFIG_FILE);
                 properties.load(input);
                 input.close();
+                serverCommandsAllowed = Boolean.parseBoolean(
+                    properties.getProperty("allowServerCommands", "false")
+                        .trim());
                 String existing = properties.getProperty("pairingToken", "")
                     .trim();
                 if (existing.length() >= 64) return existing;

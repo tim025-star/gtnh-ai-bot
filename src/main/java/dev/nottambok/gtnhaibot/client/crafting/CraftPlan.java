@@ -2,7 +2,9 @@ package dev.nottambok.gtnhaibot.client.crafting;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 public final class CraftPlan {
 
@@ -10,10 +12,12 @@ public final class CraftPlan {
 
         private final RecipeDefinition recipe;
         private final int crafts;
+        private final Map<StackKey, Integer> fuel;
 
-        Step(RecipeDefinition recipe, int crafts) {
+        Step(RecipeDefinition recipe, int crafts, Map<StackKey, Integer> fuel) {
             this.recipe = recipe;
             this.crafts = crafts;
+            this.fuel = Collections.unmodifiableMap(new LinkedHashMap<StackKey, Integer>(fuel));
         }
 
         public RecipeDefinition getRecipe() {
@@ -22,6 +26,11 @@ public final class CraftPlan {
 
         public int getCrafts() {
             return crafts;
+        }
+
+        /** The fuel reserved for a furnace step, in the order to load it; empty for other stations. */
+        public Map<StackKey, Integer> getFuel() {
+            return fuel;
         }
     }
 
